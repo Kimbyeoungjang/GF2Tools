@@ -26,6 +26,7 @@ from ...services.formations import FormationService
 from ...services.dolls import DollCharacterResolver
 from ...services.doll_skill_cycles import DollSkillCycleStore
 from ...services.formation_preferences import FormationMemberPreferenceStore, FormationSkillCycleAdapter
+from ...services.remolding_allocation_priority import RemoldingAllocationPriorityStore
 from ...services.remote_assets import site_asset_cache_path
 from ...services.remolding_recommendation import RemoldingRecommendationService
 from ..data import OwnedDollCatalog, remolding_meta
@@ -55,6 +56,7 @@ class FormationPage(DeferredRefreshPage):
         self.portraits = portraits
         self.svc = FormationService(repo)
         self.member_preferences = FormationMemberPreferenceStore(repo.path.parent)
+        self.allocation_priorities = RemoldingAllocationPriorityStore(repo.path.parent)
         self.global_skill_cycles = DollSkillCycleStore(repo.path.parent)
         self.plan_id: int | None = None
         self._refresh_token = None
@@ -706,8 +708,10 @@ class FormationPage(DeferredRefreshPage):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        deleted_plan_id = int(self.plan_id)
         try:
-            self.svc.delete(self.plan_id)
+            self.svc.delete(deleted_plan_id)
+            self.allocation_priorities.clear_formation(deleted_plan_id)
         except Exception as exc:
             show_error(self, "제대 삭제 실패", exc)
             return

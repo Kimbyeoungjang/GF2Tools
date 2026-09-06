@@ -156,6 +156,7 @@ class _RemoldingAllocationPlanner:
         priority_multiplier: float,
         targets_by_character: dict[str, dict[str, Any]] | None,
         priority_character_keys: set[str] | None,
+        character_priority_order: Iterable[str] | None,
         character_level_override: int | None,
         should_cancel: Callable[[], bool] | None,
     ) -> None:
@@ -163,7 +164,27 @@ class _RemoldingAllocationPlanner:
         self.repo = optimizer.repo
         self.recommendation = optimizer.recommendation
         self.should_cancel = should_cancel
-        self.keys = [str(k) for k in character_keys if self.recommendation.has_character(str(k))]
+        raw_keys = [str(k) for k in character_keys if self.recommendation.has_character(str(k))]
+        requested_order: list[str] = []
+        seen_priority: set[str] = set()
+        if character_priority_order is not None:
+            for raw_key in character_priority_order:
+                key = str(raw_key)
+                if key in raw_keys and key not in seen_priority:
+                    seen_priority.add(key)
+                    requested_order.append(key)
+        self.has_explicit_character_priority = character_priority_order is not None
+        self.character_priority_order = requested_order + [
+            key for key in raw_keys if key not in seen_priority
+        ]
+        self.keys = (
+            list(self.character_priority_order)
+            if self.has_explicit_character_priority
+            else raw_keys
+        )
+        self.character_priority_rank = {
+            key: index + 1 for index, key in enumerate(self.character_priority_order)
+        }
         self.characters = {key: self.recommendation.get_character(key) for key in self.keys}
         self.priority_character_keys = {
             str(k) for k in (priority_character_keys or set()) if str(k) in self.keys
@@ -440,6 +461,15 @@ class _RemoldingAllocationPlanner:
             objective += 1e-3
             if notes is not None:
                 notes.append("즐겨찾기 우선")
+        if self.has_explicit_character_priority and objective > 0:
+            rank = int(self.character_priority_rank.get(key) or len(self.keys) or 1)
+            # Only break otherwise-near-equal assignment choices here.  The
+            # stronger ordering policy lives in _allocation_metric so the
+            # existing Lv.60/target semantics remain dominant.
+            strength = max(0, len(self.keys) - rank + 1)
+            objective += max(1.0, abs(objective)) * strength * 1e-10
+            if notes is not None:
+                notes.append(f"캐릭터 배치 {rank}순위")
         if explain:
             return objective, " · ".join(notes or [])
         return objective
@@ -674,11 +704,35 @@ class _RemoldingAllocationPlanner:
     ) -> tuple[Any, ...]:
         pheno_metric = self._phenomenon_metric(self.keys, pheno_status_by_key)
 
-        priority_metric: list[int] = []
+        # User character order is a distribution policy, not a replacement for
+        # the structural Lv.60 gate.  Global phenomenon completion therefore
+        # remains first.  When two allocations have the same global structural
+        # quality, compare higher-priority characters one by one.  This makes a
+        # scarce better piece go to rank 1 before rank 2 without needlessly
+        # breaking another character's achievable Lv.60 setup.
+        ordered_pheno_metric: list[int] = []
+        if self.has_explicit_character_priority:
+            for key in self.character_priority_order:
+                ordered_pheno_metric.extend(
+                    self._phenomenon_metric((key,), pheno_status_by_key)
+                )
+
+        target_priority_metric: list[int] = []
         for priority in self.priorities:
-            priority_metric.extend(
+            # Keep option-target priority groups lexicographic.  Character order
+            # refines distribution *within* each target priority, so a rank-1
+            # character's priority-1 target can never be pushed behind another
+            # character's priority-2 target.
+            target_priority_metric.extend(
                 self._target_priority_metric(self.keys, target_status_by_key, priority)
             )
+            if self.has_explicit_character_priority:
+                for key in self.character_priority_order:
+                    target_priority_metric.extend(
+                        self._target_priority_metric(
+                            (key,), target_status_by_key, priority
+                        )
+                    )
 
         favorite_pheno_metric = (0, 0, 0, 0, 0)
         favorite_target_metric: list[int] = []
@@ -696,22 +750,32 @@ class _RemoldingAllocationPlanner:
                     )
                 )
 
+        planner_by_priority: list[float] = []
+        if self.has_explicit_character_priority:
+            planner_by_priority = [
+                sum(float(x["score"]) for x in allocations[key])
+                for key in self.character_priority_order
+            ]
         planner_total = sum(
             sum(float(x["score"]) for x in allocations[key]) for key in self.keys
         )
         if any(self.targets.values()):
-            # Formation policy is lexicographic: first make as many requested
-            # phenomenon stages (normally Lv.60 꽃) active as possible, then
-            # maximize closeness to those gates.  Only after that do explicit
-            # option targets and their priorities participate.
             return (
                 *pheno_metric,
+                *ordered_pheno_metric,
                 *favorite_pheno_metric,
-                *priority_metric,
+                *target_priority_metric,
                 *favorite_target_metric,
+                *planner_by_priority,
                 planner_total,
             )
-        return (*pheno_metric, *favorite_pheno_metric, planner_total)
+        return (
+            *pheno_metric,
+            *ordered_pheno_metric,
+            *favorite_pheno_metric,
+            *planner_by_priority,
+            planner_total,
+        )
 
     def _update_dynamic_weights(
         self,
@@ -998,7 +1062,7 @@ class _RemoldingAllocationPlanner:
             phenomenon_status = self.recommendation.phenomenon_status(
                 key, pieces, character_level=character_level
             )
-            result_rows.append({
+            row = {
                 "character_key": key,
                 "character": char,
                 "pieces": pieces,
@@ -1028,8 +1092,11 @@ class _RemoldingAllocationPlanner:
                     }
                     for priority in self.priorities
                 },
-            })
-        return {
+            }
+            if self.has_explicit_character_priority:
+                row["allocation_priority"] = self.character_priority_rank.get(key)
+            result_rows.append(row)
+        output = {
             "rows": result_rows,
             "total_score": total,
             "missing_slots": shortage_count,
@@ -1038,6 +1105,9 @@ class _RemoldingAllocationPlanner:
             "targets_by_character": self.targets,
             "target_priorities": self.priorities,
         }
+        if self.has_explicit_character_priority:
+            output["character_priority_order"] = list(self.character_priority_order)
+        return output
 
 
 class EquipmentOptimizer:
@@ -1181,6 +1251,7 @@ class EquipmentOptimizer:
         priority_multiplier: float = 2.0,
         targets_by_character: dict[str, dict[str, Any]] | None = None,
         priority_character_keys: set[str] | None = None,
+        character_priority_order: Iterable[str] | None = None,
         character_level_override: int | None = None,
         should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
@@ -1198,6 +1269,7 @@ class EquipmentOptimizer:
             priority_multiplier=priority_multiplier,
             targets_by_character=targets_by_character,
             priority_character_keys=priority_character_keys,
+            character_priority_order=character_priority_order,
             character_level_override=character_level_override,
             should_cancel=should_cancel,
         ).run()
@@ -1304,6 +1376,7 @@ class EquipmentOptimizer:
         remolding_priority_by_position: dict[int, set[str]] | None,
         remolding_priority_multiplier: float,
         remolding_targets_by_position: dict[int, dict[str, Any]] | None,
+        character_priority_order: Iterable[str] | None,
         character_level_override: int | None,
         should_cancel: Callable[[], bool] | None,
     ) -> None:
@@ -1318,6 +1391,7 @@ class EquipmentOptimizer:
             priority_multiplier=remolding_priority_multiplier,
             targets_by_character=targets_by_key,
             priority_character_keys=self.favorite_character_keys(),
+            character_priority_order=character_priority_order,
             character_level_override=character_level_override,
             should_cancel=should_cancel,
         )
@@ -1338,6 +1412,8 @@ class EquipmentOptimizer:
                 if priority_labels and not target_status
                 else ""
             )
+            allocation_rank = int(row.get("allocation_priority") or 0)
+            character_priority_tail = f" · 배치 {allocation_rank}순위" if allocation_rank else ""
             pheno = row.get("phenomenon_status") or {}
             desired = pheno.get("desired") or {}
             pheno_tail = (
@@ -1349,7 +1425,7 @@ class EquipmentOptimizer:
             )
             result[pos].notes["remolding"] = (
                 f"캐릭터별 현상 요구치를 최우선으로 {len(row['pieces'])}/6개를 "
-                f"제대 내부에서 중복 없이 배치{pheno_tail}{target_tail}{priority_tail}"
+                f"제대 내부에서 중복 없이 배치{character_priority_tail}{pheno_tail}{target_tail}{priority_tail}"
             )
             result[pos].remolding_target_status = target_status
 
@@ -1388,6 +1464,7 @@ class EquipmentOptimizer:
         remolding_priority_by_position: dict[int, set[str]] | None = None,
         remolding_priority_multiplier: float = 2.0,
         remolding_targets_by_position: dict[int, dict[str, Any]] | None = None,
+        remolding_character_priority_order: Iterable[str] | None = None,
         character_level_override: int | None = None,
         should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
@@ -1408,6 +1485,7 @@ class EquipmentOptimizer:
             remolding_priority_by_position=remolding_priority_by_position,
             remolding_priority_multiplier=remolding_priority_multiplier,
             remolding_targets_by_position=remolding_targets_by_position,
+            character_priority_order=remolding_character_priority_order,
             character_level_override=character_level_override,
             should_cancel=should_cancel,
         )
@@ -1428,6 +1506,9 @@ class EquipmentOptimizer:
                 if value
             },
             "remolding_priority_multiplier": float(remolding_priority_multiplier),
+            "remolding_character_priority_order": [
+                str(key) for key in (remolding_character_priority_order or [])
+            ],
             "remolding_targets_by_position": {
                 str(key): {
                     str(option_key): dict(spec)

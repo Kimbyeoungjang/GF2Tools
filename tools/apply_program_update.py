@@ -65,17 +65,6 @@ def _wait_for_process(pid: int, timeout: float = 60.0) -> bool:
     return False
 
 
-def _archive_manifest(package: Path) -> dict[str, object] | None:
-    with zipfile.ZipFile(package, "r") as archive:
-        try:
-            payload = json.loads(archive.read(BINARY_MANIFEST).decode("utf-8"))
-        except KeyError:
-            return None
-    if not isinstance(payload, dict):
-        raise RuntimeError("binary update manifest가 올바르지 않습니다.")
-    return payload
-
-
 def _validate_archive(package: Path, expected_version: str) -> str:
     with zipfile.ZipFile(package, "r") as archive:
         names = {item.filename for item in archive.infolist() if not item.is_dir()}
@@ -241,6 +230,69 @@ def _replace_binary(staging: Path, root: Path, rollback: Path) -> None:
         raise
 
 
+def _remove_path(path: Path) -> None:
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _cleanup_successful_update(update_root: Path, package: Path) -> None:
+    """Remove staged update artifacts after a verified install succeeds.
+
+    ``update.log`` is intentionally retained for diagnostics.  Everything
+    else inside ``.gfl2_update`` is staging/rollback state and is no longer
+    useful once the installed version has been verified.
+    """
+    try:
+        package.relative_to(update_root)
+    except ValueError:
+        _remove_path(package)
+
+    if not update_root.is_dir():
+        return
+    for child in list(update_root.iterdir()):
+        if child.name == "update.log":
+            continue
+        _remove_path(child)
+
+
+def _schedule_self_cleanup(path: Path | None) -> None:
+    """Best-effort removal of the detached updater's private temp folder."""
+    if path is None:
+        return
+    target = path.resolve()
+    try:
+        target.relative_to(Path(tempfile.gettempdir()).resolve())
+    except ValueError:
+        return
+    if not target.name.startswith("gfl2tools-updater-"):
+        return
+    if os.name != "nt":
+        shutil.rmtree(target, ignore_errors=True)
+        return
+    # The updater EXE is still mapped until this process exits, so delegate
+    # deletion to cmd.exe after a short delay.  The path comes only from the
+    # launcher's internally-created tempfile directory.
+    command = f'timeout /t 2 /nobreak >nul & rmdir /s /q "{target}"'
+    creationflags = (
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        | getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    )
+    try:
+        subprocess.Popen(
+            ["cmd.exe", "/d", "/s", "/c", command],
+            creationflags=creationflags,
+            close_fds=True,
+        )
+    except OSError:
+        pass
+
+
 def _restart(root: Path) -> None:
     executable = root / "GF2Tools.exe"
     if executable.is_file():
@@ -265,6 +317,7 @@ def main() -> int:
     parser.add_argument("--parent-pid", required=True, type=int)
     parser.add_argument("--expected-version", required=True)
     parser.add_argument("--restart", action="store_true")
+    parser.add_argument("--self-cleanup-dir", type=Path)
     args = parser.parse_args()
 
     root = args.root.resolve()
@@ -306,14 +359,8 @@ def main() -> int:
                     _rollback_source(root, rollback, replaced, created)
                     raise
         log(f"Updated GF2Tools to v{args.expected_version} ({package_kind})")
-        try:
-            (update_root / "pending.json").unlink()
-        except FileNotFoundError:
-            pass
-        try:
-            package.unlink()
-        except FileNotFoundError:
-            pass
+        _cleanup_successful_update(update_root, package)
+        log("Cleaned successful update staging artifacts")
         if args.restart:
             _restart(root)
         return 0
@@ -322,6 +369,8 @@ def main() -> int:
         if args.restart:
             _restart(root)
         return 1
+    finally:
+        _schedule_self_cleanup(args.self_cleanup_dir)
 
 
 if __name__ == "__main__":

@@ -22,10 +22,12 @@ from ...repository import Repository
 from ...services.dolls import DollCharacterResolver
 from ...services.formations import FormationService
 from ...services.optimizer import EquipmentOptimizer
+from ...services.remolding_allocation_priority import RemoldingAllocationPriorityStore
 from ..data import remolding_meta
 from ..jobs.formation import optimize_formation
 from ..jobs.revision import result_is_current
 from ..formation_widgets import RemoldingPieceSummaryWidget
+from .remolding_priority import RemoldingAllocationPriorityDialog
 from ..models import DataTableModel, TABLE_ROW_ROLE
 from ..widgets import (
     BusyButton,
@@ -134,6 +136,8 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.pool = QThreadPool.globalInstance()
         self._job_active = False
         self._job_handle = None
+        self.priority_store = RemoldingAllocationPriorityStore(repo.path.parent)
+        self.character_priority_order = self._load_priority_order()
 
         root = dialog_layout(self)
         root.addWidget(
@@ -208,8 +212,11 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.member_detail.setToolTip("현재 행의 인형 상세 팝업을 열어 리몰딩 목표도 바로 수정합니다.")
         self.result_detail = QPushButton("계산 결과 상세")
         self.result_detail.setEnabled(False)
+        self.priority_btn = QPushButton("배치 우선순위")
+        self.priority_btn.setToolTip("이 제대에서 좋은 리몰딩을 먼저 배정받을 인형 순서를 정합니다.")
         action_row.addWidget(self.member_detail)
         action_row.addWidget(self.result_detail)
+        action_row.addWidget(self.priority_btn)
         action_row.addStretch(1)
         self.calc = BusyButton("추천 배치 계산")
         self.calc.setObjectName("AccentButton")
@@ -229,8 +236,65 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
 
         self.member_detail.clicked.connect(self._open_selected_member_editor)
         self.result_detail.clicked.connect(self._open_selected_result)
+        self.priority_btn.clicked.connect(self._edit_priority_order)
         self.calc.clicked.connect(self.calculate)
         self.apply.clicked.connect(self.apply_result)
+
+    def _priority_entries(self) -> list[dict[str, Any]]:
+        plan = self._plan()
+        resolver = DollCharacterResolver(self.repo)
+        entries: list[dict[str, Any]] = []
+        for member in sorted(plan.get("members", []), key=lambda row: int(row.get("position") or 0)):
+            key = resolver.character_key_for_doll(int(member.get("doll_id") or 0))
+            if not key:
+                continue
+            entries.append({
+                "character_key": key,
+                "name": str(member.get("doll_name") or key),
+                "subtitle": f"제대 슬롯 {int(member.get('position') or 0)}",
+            })
+        return entries
+
+    def _load_priority_order(self) -> list[str]:
+        entries = self._priority_entries()
+        keys = [str(entry["character_key"]) for entry in entries]
+        return self.priority_store.formation_order(self.plan_id, keys)
+
+    def _priority_rank(self, character_key: str) -> int | None:
+        try:
+            return self.character_priority_order.index(str(character_key)) + 1
+        except ValueError:
+            return None
+
+    def _edit_priority_order(self) -> None:
+        entries = self._priority_entries()
+        if len(entries) < 2:
+            QMessageBox.information(self, "배치 우선순위", "우선순위를 정하려면 제대에 인형이 2명 이상 있어야 합니다.")
+            return
+        default_order = [str(entry["character_key"]) for entry in entries]
+        current = self.priority_store.formation_order(self.plan_id, default_order)
+        dialog = RemoldingAllocationPriorityDialog(
+            entries,
+            current,
+            self,
+            title="제대 리몰딩 배치 우선순위",
+            reset_order=default_order,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.character_priority_order = dialog.ordered_keys()
+        try:
+            self.priority_store.set_formation_order(self.plan_id, self.character_priority_order)
+        except Exception as exc:
+            show_error(self, "배치 우선순위 저장 실패", exc)
+            return
+        self.result = None
+        self._result_request_token = None
+        self._preview_dirty = False
+        self.apply.setEnabled(False)
+        self.result_detail.setEnabled(False)
+        self.summary.setText("배치 우선순위를 변경했습니다. 추천 배치를 다시 계산하세요.")
+        self._show_initial_members()
 
     @staticmethod
     def _selected_categories() -> set[str]:
@@ -261,6 +325,8 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
                 {
                     "position": int(member.get("position") or 0),
                     "name": str(member.get("doll_name") or member.get("doll_id") or ""),
+                    "priority": self._priority_rank(key) if key else None,
+                    "priority_text": (f"{self._priority_rank(key)}순위" if key and self._priority_rank(key) else "—"),
                     "level": f"Lv.{level}",
                     "remoldings": len(member.get("remolding_uids") or []),
                     "score": None,
@@ -283,18 +349,19 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
             [
                 ("슬롯", "position"),
                 ("인형", "name"),
+                ("우선", "priority_text"),
                 ("계산 레벨", "level"),
                 ("리몰딩", "remoldings"),
                 ("점수", "score_text"),
                 ("추천 패턴", "pattern"),
             ],
             self,
-            sort_getters=["position", "name", "level", "remoldings", "score", "pattern"],
+            sort_getters=["position", "name", "priority", "level", "remoldings", "score", "pattern"],
         )
         replace_table_model(self.table, model)
         configure_table_view(
             self.table,
-            widths={0: 64, 1: 150, 2: 92, 3: 78, 4: 90, 5: 480},
+            widths={0: 64, 1: 145, 2: 72, 3: 92, 4: 78, 5: 90, 6: 430},
             select_rows=True,
         )
         self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
@@ -405,6 +472,7 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self._job_active = True
         self.calc.set_busy(True, "계산 중…")
         self.close_button.setEnabled(False)
+        self.priority_btn.setEnabled(False)
         self.apply.setEnabled(False)
         self._result_request_token = None
         self.summary.setText("보유 리몰딩을 기준으로 제대 전체 배치를 계산하고 있습니다…")
@@ -421,6 +489,7 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
                 request_token,
                 should_cancel,
                 character_level_override=self.global_level_override,
+                character_priority_order=list(self.character_priority_order),
             ),
             on_result=self._optimization_ready,
             on_error=self._optimization_failed,
@@ -436,6 +505,7 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self._job_active = False
         self.calc.set_busy(False)
         self.close_button.setEnabled(True)
+        self.priority_btn.setEnabled(True)
 
     def _optimization_ready(self, payload) -> None:
         request_token, worker_start, worker_end, result = payload
@@ -486,6 +556,12 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
                     {
                         "position": slot,
                         "name": names.get(slot, ""),
+                        "priority": self._priority_rank(str((visual or {}).get("character_key") or "")),
+                        "priority_text": (
+                            f"{self._priority_rank(str((visual or {}).get('character_key') or ''))}순위"
+                            if self._priority_rank(str((visual or {}).get("character_key") or ""))
+                            else "—"
+                        ),
                         "level": f"Lv.{int((visual or {}).get('character_level') or 60)}",
                         "remoldings": len(row.get("remolding_uids") or []),
                         "score": score,

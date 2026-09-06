@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any, Callable
 from urllib.request import Request, urlopen
 import zipfile
@@ -428,12 +429,19 @@ class ApplicationUpdater:
             raise RuntimeError("업데이트 패키지가 허용된 스테이징 폴더 밖에 있습니다.") from exc
 
         frozen = bool(getattr(sys, "frozen", False))
+        helper_temp_dir: Path | None = None
         if frozen:
             helper = self.project_root / "GF2ToolsUpdater.exe"
             if not helper.is_file():
                 raise RuntimeError("프로그램 업데이트 적용 실행 파일이 없습니다.")
-            self.update_dir.mkdir(parents=True, exist_ok=True)
-            staged_helper = self.update_dir / "GF2ToolsUpdater.exe"
+            # Do not run the updater from .gfl2_update.  A running Windows EXE
+            # cannot be removed reliably, which used to leave stale updater
+            # copies in the application's update staging directory after a
+            # successful update.  Run a private copy from the OS temp folder
+            # instead so the application staging directory can be cleaned in
+            # full as soon as installation succeeds.
+            helper_temp_dir = Path(tempfile.mkdtemp(prefix="gfl2tools-updater-"))
+            staged_helper = helper_temp_dir / "GF2ToolsUpdater.exe"
             shutil.copy2(helper, staged_helper)
             command = [
                 str(staged_helper),
@@ -442,6 +450,7 @@ class ApplicationUpdater:
                 "--parent-pid", str(int(parent_pid or os.getpid())),
                 "--expected-version", staged.version,
                 "--restart",
+                "--self-cleanup-dir", str(helper_temp_dir),
             ]
         else:
             helper = self.project_root / "tools" / "apply_program_update.py"
@@ -465,4 +474,9 @@ class ApplicationUpdater:
             )
         else:
             kwargs["start_new_session"] = True
-        subprocess.Popen(command, **kwargs)
+        try:
+            subprocess.Popen(command, **kwargs)
+        except Exception:
+            if helper_temp_dir is not None:
+                shutil.rmtree(helper_temp_dir, ignore_errors=True)
+            raise

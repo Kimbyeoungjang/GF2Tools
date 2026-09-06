@@ -49,6 +49,7 @@ def allocate_owned_remoldings(
     should_cancel: Callable[[], bool] | None = None,
     *,
     character_level_override: int | None = None,
+    character_priority_order: list[str] | None = None,
 ):
     with Repository(db_path) as repo:
         worker_start = repo.state_token()
@@ -59,6 +60,7 @@ def allocate_owned_remoldings(
             character_keys,
             targets_by_character=targets,
             priority_character_keys=set(),
+            character_priority_order=character_priority_order,
             character_level_override=character_level_override,
             should_cancel=should_cancel,
         )

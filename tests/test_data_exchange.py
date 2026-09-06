@@ -152,3 +152,12 @@ def test_user_csv_bundle_import_rebuilds_equipment_sidecar_from_csv_only(tmp_pat
         assert sidecar["dolls"]["1008"]["weapon_uid"] == 39
         assert sidecar["dolls"]["1008"]["fixed_key_ids"] == [202501]
         assert sidecar["weapons_by_uid"]["39"]["item_id_candidates"] == [10743, 10744]
+
+
+def test_user_exchange_includes_remolding_allocation_priority_sidecar():
+    from gfl2tool.services.data_exchange import _FILE_GROUPS, USER_BACKUP_DATASETS
+
+    assert _FILE_GROUPS["remolding_allocation_priority"] == (
+        "remolding_allocation_priorities.json",
+    )
+    assert "remolding_allocation_priority" in USER_BACKUP_DATASETS

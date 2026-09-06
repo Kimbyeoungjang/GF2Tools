@@ -28,10 +28,12 @@ from ... import reference
 from ...atomic_io import atomic_write_json
 from ...repository import Repository
 from ...services.doll_categories import DollCategoryStore
+from ...services.remolding_allocation_priority import RemoldingAllocationPriorityStore
 from ..images import PortraitLoader
 from ..jobs.revision import result_is_current
 from ..jobs.remolding_optimizer import allocate_owned_remoldings
 from .category_assign import DollCategoryAssignDialog
+from .remolding_priority import RemoldingAllocationPriorityDialog
 from ..models import (
     DataTableModel,
     DollCardDelegate,
@@ -72,6 +74,7 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
         self.portraits = portraits
         self.pool = QThreadPool.globalInstance()
         self.category_store = DollCategoryStore(repo.path.parent)
+        self.priority_store = RemoldingAllocationPriorityStore(repo.path.parent)
         self.result: dict | None = None
         self.character_level_override = max(0, min(60, int(character_level_override)))
         self._job_active = False
@@ -171,9 +174,12 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
         actions = QHBoxLayout()
         self.calc = BusyButton("선택 대상 계산")
         self.calc.setObjectName("AccentButton")
+        self.priority_btn = QPushButton("선택 배치 우선순위")
+        self.priority_btn.setToolTip("현재 선택한 인형끼리 좋은 리몰딩을 먼저 배정받을 순서를 정합니다.")
         self.export = QPushButton("결과 JSON 저장")
         self.export.setEnabled(False)
         actions.addWidget(self.calc)
+        actions.addWidget(self.priority_btn)
         actions.addWidget(self.export)
         actions.addStretch(1)
 
@@ -189,6 +195,7 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
         self.select_all.clicked.connect(self.view.selectAll)
         self.clear.clicked.connect(self.view.clearSelection)
         self.calc.clicked.connect(self._calculate)
+        self.priority_btn.clicked.connect(self._edit_priority_order)
         self.export.clicked.connect(self._export)
         self.table.clicked.connect(self._show_detail)
         self.table.doubleClicked.connect(self._open_detail)
@@ -219,7 +226,7 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
         self.remove_category.setEnabled(bool(category))
 
     def _assign_category(self) -> None:
-        keys = self._selected_keys()
+        keys = self._ordered_selected_keys()
         if not keys:
             QMessageBox.information(self, "인형 카테고리", "먼저 카테고리에 넣을 인형을 선택하세요.")
             return
@@ -260,10 +267,48 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
                 selected.append(key)
         return selected
 
+    def _ordered_selected_keys(self) -> list[str]:
+        return self.priority_store.global_order(self._selected_keys())
+
+    def _edit_priority_order(self) -> None:
+        keys = self._selected_keys()
+        if len(keys) < 2:
+            QMessageBox.information(self, "선택 배치 우선순위", "인형을 2명 이상 선택하세요.")
+            return
+        entries = [
+            {
+                "character_key": key,
+                "name": str(self._entry_for_key(key).get("name") or key),
+                "subtitle": str(self._entry_for_key(key).get("element_label") or ""),
+            }
+            for key in keys
+        ]
+        dialog = RemoldingAllocationPriorityDialog(
+            entries,
+            self.priority_store.global_order(keys),
+            self,
+            title="선택 인형 리몰딩 배치 우선순위",
+            reset_order=keys,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            self.priority_store.update_global_subset(dialog.ordered_keys())
+        except Exception as exc:
+            show_error(self, "배치 우선순위 저장 실패", exc)
+            return
+        self._update_selected_preview()
+        ordered = self._ordered_selected_keys()
+        first = str(self._entry_for_key(ordered[0]).get("name") or ordered[0]) if ordered else "—"
+        self.status.setText(f"선택 {len(ordered)}명 · 현재 1순위 {first} · 계산 시 이 순서를 반영합니다.")
+
     def _selection_changed(self, _selected=None, _deselected=None) -> None:
         keys = self._selected_keys()
+        self.priority_btn.setEnabled(len(keys) >= 2)
         if keys:
-            self.status.setText(f"선택 {len(keys)}명 · 계산 버튼을 누르면 이 인형들만 중복 없이 자동 배치합니다.")
+            ordered = self.priority_store.global_order(keys)
+            first = str(self._entry_for_key(ordered[0]).get("name") or ordered[0]) if ordered else "—"
+            self.status.setText(f"선택 {len(keys)}명 · 1순위 {first} · 이 인형들만 중복 없이 자동 배치합니다.")
             self.status.setObjectName("AccentText")
         else:
             self.status.setText("계산할 캐릭터를 카드에서 선택하세요.")
@@ -279,7 +324,7 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
         )
 
     def _update_selected_preview(self) -> None:
-        keys = self._selected_keys()
+        keys = self._ordered_selected_keys()
         self.selected_preview.clear()
         if not keys:
             item = QListWidgetItem("선택 없음")
@@ -311,7 +356,7 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
             self._update_selected_preview()
 
     def _calculate(self) -> None:
-        keys = self._selected_keys()
+        keys = self._ordered_selected_keys()
         if not keys:
             QMessageBox.information(
                 self,
@@ -336,6 +381,7 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
                 request_token,
                 should_cancel,
                 character_level_override=self.character_level_override,
+                character_priority_order=keys,
             ),
             on_result=self._allocation_ready,
             on_error=lambda error: show_error(self, "배치 계산 실패", error),
@@ -380,6 +426,12 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
                 {
                     "row_index": row_index,
                     "name": name,
+                    "priority": int(row.get("allocation_priority") or 0),
+                    "priority_text": (
+                        f"{int(row.get('allocation_priority'))}순위"
+                        if row.get("allocation_priority")
+                        else "—"
+                    ),
                     "allocation": f"{piece_count}/{piece_count + missing}",
                     "score": score,
                     "score_text": f"{score:,.0f}",
@@ -395,13 +447,14 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
             prepared,
             [
                 ("인형", "name"),
+                ("우선", "priority_text"),
                 ("배치", "allocation"),
                 ("점수", "score_text"),
                 ("현상", "phenomenon"),
                 ("목표", "target"),
             ],
             self,
-            sort_getters=["name", "allocation", "score", "phenomenon", "target"],
+            sort_getters=["name", "priority", "allocation", "score", "phenomenon", "target"],
         )
         replace_table_model(self.table, model)
         configure_table_view(self.table, select_rows=True)

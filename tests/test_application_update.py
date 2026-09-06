@@ -9,7 +9,8 @@ import zipfile
 
 import pytest
 
-from gfl2tool.services.app_update import ApplicationUpdater
+import gfl2tool.services.app_update as app_update_module
+from gfl2tool.services.app_update import ApplicationUpdater, StagedApplicationUpdate
 
 
 def _release_zip(version: str = "1.0.1") -> bytes:
@@ -221,3 +222,134 @@ def test_application_update_check_carries_release_notes(monkeypatch, tmp_path):
     result = updater.check_for_update("https://github.com/example/project/releases")
     assert result.update_available is True
     assert "checklist fixes" in result.release_notes
+
+
+
+def test_update_helper_cleans_successful_staging_artifacts(tmp_path):
+    import subprocess
+    import sys
+
+    root = tmp_path / "app"
+    (root / "src/gfl2tool").mkdir(parents=True)
+    (root / "tools").mkdir(parents=True)
+    (root / "data").mkdir(parents=True)
+    (root / "src/gfl2tool/_version.py").write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+    (root / "bootstrap.py").write_text("old\n", encoding="utf-8")
+    (root / "start_gfl2_tools.bat").write_text("@echo off\n", encoding="utf-8")
+    (root / "data/user.txt").write_text("keep", encoding="utf-8")
+
+    update_dir = root / ".gfl2_update"
+    update_dir.mkdir()
+    package = update_dir / "gfl2-tools-update-v1.0.1.zip"
+    package.write_bytes(_release_zip("1.0.1"))
+    (update_dir / "pending.json").write_text("{}", encoding="utf-8")
+    (update_dir / "GF2ToolsUpdater.exe").write_bytes(b"stale-updater")
+    (update_dir / "rollback-v0.9.9").mkdir()
+    (update_dir / "rollback-v0.9.9/old.txt").write_text("old", encoding="utf-8")
+
+    helper = Path("tools/apply_program_update.py").resolve()
+    subprocess.run(
+        [
+            sys.executable,
+            str(helper),
+            "--root", str(root),
+            "--package", str(package),
+            "--parent-pid", "0",
+            "--expected-version", "1.0.1",
+        ],
+        check=True,
+    )
+
+    assert (root / "data/user.txt").read_text(encoding="utf-8") == "keep"
+    assert sorted(path.name for path in update_dir.iterdir()) == ["update.log"]
+    log = (update_dir / "update.log").read_text(encoding="utf-8")
+    assert "Updated GF2Tools to v1.0.1" in log
+    assert "Cleaned successful update staging artifacts" in log
+
+
+def test_update_helper_preserves_staging_artifacts_on_failure(tmp_path):
+    import subprocess
+    import sys
+
+    root = tmp_path / "app"
+    root.mkdir()
+    update_dir = root / ".gfl2_update"
+    update_dir.mkdir()
+    package = update_dir / "broken.zip"
+    package.write_bytes(b"not a zip")
+    (update_dir / "pending.json").write_text('{"version":"9.9.9"}', encoding="utf-8")
+    (update_dir / "diagnostic.tmp").write_text("keep for diagnostics", encoding="utf-8")
+
+    helper = Path("tools/apply_program_update.py").resolve()
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(helper),
+            "--root", str(root),
+            "--package", str(package),
+            "--parent-pid", "0",
+            "--expected-version", "9.9.9",
+        ],
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert package.is_file()
+    assert (update_dir / "pending.json").is_file()
+    assert (update_dir / "diagnostic.tmp").is_file()
+    assert "Update failed:" in (update_dir / "update.log").read_text(encoding="utf-8")
+
+
+def test_frozen_update_helper_runs_outside_application_staging_dir(tmp_path, monkeypatch):
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "GF2ToolsUpdater.exe").write_bytes(b"helper")
+    updater = ApplicationUpdater(root)
+    updater.update_dir.mkdir()
+    package = updater.update_dir / "gfl2-tools-update-v1.0.6.zip"
+    package.write_bytes(b"package")
+    staged = StagedApplicationUpdate(
+        version="1.0.6",
+        tag="v1.0.6",
+        asset_name=package.name,
+        package_path=package,
+        sha256="dummy",
+        package_kind="binary",
+    )
+
+    helper_temp = tmp_path / "system-temp" / "gfl2tools-updater-test"
+
+    def fake_mkdtemp(*, prefix: str):
+        assert prefix == "gfl2tools-updater-"
+        helper_temp.mkdir(parents=True)
+        return str(helper_temp)
+
+    launched: dict[str, object] = {}
+
+    class DummyProcess:
+        pass
+
+    def fake_popen(command, **kwargs):
+        launched["command"] = list(command)
+        launched["kwargs"] = dict(kwargs)
+        return DummyProcess()
+
+    monkeypatch.setattr(app_update_module.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(app_update_module.tempfile, "mkdtemp", fake_mkdtemp)
+    monkeypatch.setattr(app_update_module.subprocess, "Popen", fake_popen)
+
+    updater.launch_staged_update(staged, parent_pid=1234)
+
+    command = launched["command"]
+    assert isinstance(command, list)
+    helper_path = Path(command[0])
+    assert updater.update_dir.resolve() not in helper_path.parents
+    assert helper_path == helper_temp / "GF2ToolsUpdater.exe"
+    assert command[command.index("--self-cleanup-dir") + 1] == str(helper_temp)
+    assert command[command.index("--parent-pid") + 1] == "1234"
+
+
+def test_update_dialog_explicitly_tells_user_to_wait_for_restart():
+    source = Path("src/gfl2tool/qtui/mainwindow.py").read_text(encoding="utf-8")
+    assert "업데이트가 완료되면 자동으로 재시작" in source
+    assert "다시 실행될 때까지 잠시 기다려 주세요" in source

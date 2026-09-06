@@ -366,7 +366,8 @@ class MainWindow(QMainWindow):
                     self,
                     "프로그램 업데이트",
                     f"GFL2 Tools v{staged_update.version} 업데이트를 검증했습니다.\n"
-                    "프로그램을 종료한 뒤 파일을 교체하고 자동으로 다시 실행합니다.",
+                    "이제 프로그램이 잠시 종료되고 업데이트가 적용됩니다.\n"
+                    "업데이트가 완료되면 자동으로 재시작되니, 다시 실행될 때까지 잠시 기다려 주세요.",
                 )
                 self._update_background_activity("program-update", "프로그램 업데이트 · 적용 준비 완료")
                 self._app_update_checking = False

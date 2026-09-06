@@ -29,6 +29,7 @@ from ...services.remolding_recommendation import (
     RemoldingRecommendationService,
 )
 from ...services.doll_categories import DollCategoryStore
+from ...services.remolding_allocation_priority import RemoldingAllocationPriorityStore
 from ...services.dolls import DollCharacterResolver
 from ...services.recommendation_profiles import (
     default_recommendation_profile_name,
@@ -42,6 +43,7 @@ from ..dialogs.remolding_scoring import OptionOverrideDialog, ScoreConfigDialog
 from ..dialogs.remolding_subset import SubsetAllocationDialog
 from ..dialogs.remolding_bulk import RemoldingBulkSettingsDialog
 from ..dialogs.remolding_profiles import TargetProfileDialog
+from ..dialogs.remolding_priority import RemoldingAllocationPriorityDialog
 from ..grouped_dolls import ElementGroupedDollView
 from ..images import PortraitLoader
 from ..theme import ELEMENT_ORDER, FACTOR_ORDER
@@ -85,6 +87,7 @@ class RemoldingOptimizerPage(DeferredRefreshPage):
         self.portraits = portraits
         self.pool = QThreadPool.globalInstance()
         self.category_store = DollCategoryStore(repo.path.parent)
+        self.priority_store = RemoldingAllocationPriorityStore(repo.path.parent)
 
         self._selected_key: str | None = None
         self._selected_entry: dict[str, Any] | None = None
@@ -102,6 +105,8 @@ class RemoldingOptimizerPage(DeferredRefreshPage):
         self._owned_job: CancellableWorkerHandle | None = None
         self._best_job: CancellableWorkerHandle | None = None
         self._all_job: CancellableWorkerHandle | None = None
+        self._allocation_busy_button: BusyButton | None = None
+        self._allocation_result_title = "전체 리몰딩 자동 배치"
         self._applied_calculation_level = 60
 
         root = page_layout(self, "리몰딩 최적화")
@@ -179,14 +184,20 @@ class RemoldingOptimizerPage(DeferredRefreshPage):
         self.best_btn.setObjectName("AccentButton")
         self.best_btn.setToolTip("선택 인형의 장착칸에 맞춰 현재 보유 리몰딩 중 최고 조합을 계산합니다.")
         self.subset_btn = QPushButton("선택 자동 배치")
-        self.subset_btn.setToolTip("여러 캐릭터를 골라 리몰딩을 중복 없이 배치합니다.")
+        self.subset_btn.setToolTip("여러 캐릭터를 골라 우선순위에 따라 리몰딩을 중복 없이 배치합니다.")
+        self.category_all_btn = BusyButton("현재 카테고리 자동 배치")
+        self.category_all_btn.setToolTip("현재 선택한 사용자 카테고리의 인형만 공용 배치 우선순위에 따라 자동 배치합니다.")
+        self.category_all_btn.setEnabled(False)
         self.all_btn = BusyButton("전체 자동 배치")
-        self.all_btn.setToolTip("보유 인형 전체에 리몰딩을 중복 없이 배분합니다.")
+        self.all_btn.setToolTip("보유 인형 전체를 공용 배치 우선순위에 따라 리몰딩을 중복 없이 배분합니다.")
+        self.priority_btn = QPushButton("배치 우선순위")
+        self.priority_btn.setToolTip("전체/카테고리/선택 자동 배치가 공통으로 사용하는 인형 우선순위를 설정합니다.")
         self.calculation_method_btn = QPushButton("계산 방식")
         self.calculation_method_btn.setToolTip("추천 점수, 현상 요구치와 자동 배치 과정을 새 창에서 자세히 설명합니다.")
-        for button in (self.best_btn, self.subset_btn, self.all_btn):
+        for button in (self.best_btn, self.subset_btn, self.category_all_btn, self.all_btn):
             primary.addWidget(button)
         primary.addSpacing(12)
+        primary.addWidget(self.priority_btn)
         primary.addWidget(self.calculation_method_btn)
         primary.addStretch(1)
         root.addLayout(primary)
@@ -431,7 +442,7 @@ overcap = max(0, raw level - maxLevel)</pre>
             <p>현상 계열 수치는 6개 리몰딩의 모든 옵션에서 센티널·뱅가드·불워크·서포트 기여 Lv.를 각각 합산합니다.</p>
             <pre>계열 누적 Lv = Σ(해당 계열 옵션의 +1/+2/+3 기여)
 단계 충족 = 캐릭터 레벨 ≥ 단계 최소 레벨 AND 모든 계열 누적 Lv ≥ 단계 요구치</pre>
-            <h3>4. 자동 배치 우선순위</h3>
+            <h3>4. 자동 배치 계산 우선순위</h3>
             <ol>
               <li><b>현상:</b> 선택한 Lv.0/10/20/30/45/60에 해당하는 단계의 부족 수치를 먼저 줄입니다.</li>
               <li><b>목표 옵션:</b> 사용자가 지정한 목표 Lv.를 우선순위 그룹 순서대로 최대한 충족합니다.</li>
@@ -439,6 +450,9 @@ overcap = max(0, raw level - maxLevel)</pre>
               <li><b>물리 제약:</b> 같은 리몰딩 UID는 한 번만 사용할 수 있고, 캐릭터별 계열 장착칸 수를 넘지 않습니다.</li>
             </ol>
             <p>즉 추천 점수가 조금 더 높더라도 현상 단계나 더 높은 우선순위 목표를 깨뜨리는 조합은 선택하지 않습니다.</p>
+            <h3>5. 인형별 배치 우선순위</h3>
+            <p><b>배치 우선순위</b>에서 1순위, 2순위, 3순위처럼 인형 순서를 지정할 수 있습니다. 전체/현재 카테고리/선택 자동 배치는 같은 공용 순위를 공유합니다.</p>
+            <p>먼저 선택된 인형 전체의 현상 충족도를 최대한 높이고, 그 결과가 같은 후보들 사이에서 상위 순위 인형의 현상 진행도·목표 옵션·추천 점수가 더 좋은 배치를 우선합니다. 따라서 1순위 때문에 달성 가능한 다른 인형의 Lv.60 현상을 불필요하게 포기하지 않습니다.</p>
             """
 
 
@@ -476,7 +490,9 @@ overcap = max(0, raw level - maxLevel)</pre>
         self.category_remove.clicked.connect(self._remove_selected_from_category)
         self.groups.entrySelected.connect(self._selected)
         self.best_btn.clicked.connect(self._best)
+        self.category_all_btn.clicked.connect(self._category_all)
         self.all_btn.clicked.connect(self._all)
+        self.priority_btn.clicked.connect(self._edit_allocation_priority)
         self.calculation_method_btn.clicked.connect(self._open_calculation_method)
         self.target_btn.clicked.connect(self._edit_targets)
         self.score_btn.clicked.connect(self._edit_scoring)
@@ -497,6 +513,13 @@ overcap = max(0, raw level - maxLevel)</pre>
             if handle is not None:
                 handle.cancel()
                 setattr(self, attr, None)
+        if self._allocation_busy_button is not None:
+            self._allocation_busy_button.set_busy(False)
+        self._allocation_busy_button = None
+        self.all_btn.setEnabled(True)
+        self.category_all_btn.setEnabled(bool(self.category_filter.currentData()))
+        self.priority_btn.setEnabled(True)
+        self.priority_btn.setEnabled(True)
         self._detail_serial += 1
         self._detail_render_token = None
 
@@ -521,6 +544,8 @@ overcap = max(0, raw level - maxLevel)</pre>
             allowed_character_keys=allowed,
         )
         self.category_remove.setEnabled(bool(category))
+        if hasattr(self, "category_all_btn"):
+            self.category_all_btn.setEnabled(bool(category) and self._all_job is None)
 
     def _refresh_category_filter(self) -> None:
         if not hasattr(self, "category_filter"):
@@ -535,7 +560,10 @@ overcap = max(0, raw level - maxLevel)</pre>
         index = self.category_filter.findData(current)
         self.category_filter.setCurrentIndex(index if index >= 0 else 0)
         self.category_filter.blockSignals(False)
-        self.category_remove.setEnabled(bool(self.category_filter.currentData()))
+        has_category = bool(self.category_filter.currentData())
+        self.category_remove.setEnabled(has_category)
+        if hasattr(self, "category_all_btn"):
+            self.category_all_btn.setEnabled(has_category and self._all_job is None)
 
     def _assign_selected_category(self) -> None:
         key = str(self._selected_key or "")
@@ -942,25 +970,103 @@ overcap = max(0, raw level - maxLevel)</pre>
         )
         dialog.exec()
 
-    def _all(self) -> None:
-        keys = self._owned_character_keys()
-        if not keys:
+    def _priority_entries(self, keys: list[str]) -> list[dict[str, Any]]:
+        allowed = set(keys)
+        return [
+            {
+                "character_key": str(entry.get("character_key") or ""),
+                "name": str(entry.get("name") or entry.get("character_key") or ""),
+                "subtitle": str(entry.get("element_label") or ""),
+            }
+            for entry in self._prepare_entries()
+            if str(entry.get("character_key") or "") in allowed
+        ]
+
+    def _ordered_allocation_keys(self, keys: list[str]) -> list[str]:
+        return self.priority_store.global_order(keys)
+
+    def _edit_allocation_priority(self) -> None:
+        category = str(self.category_filter.currentData() or "").strip()
+        if category:
+            base_keys = [
+                key for key in self._owned_character_keys()
+                if key in self.category_store.keys(category)
+            ]
+            title = f"{category} · 리몰딩 배치 우선순위"
+        else:
+            base_keys = self._owned_character_keys()
+            title = "전체 리몰딩 배치 우선순위"
+        if len(base_keys) < 2:
+            QMessageBox.information(self, "배치 우선순위", "우선순위를 정할 인형이 2명 이상 필요합니다.")
             return
-        self.all_btn.set_busy(True, "계산 중…")
+        entries = self._priority_entries(base_keys)
+        dialog = RemoldingAllocationPriorityDialog(
+            entries,
+            self.priority_store.global_order(base_keys),
+            self,
+            title=title,
+            reset_order=base_keys,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            if category:
+                self.priority_store.update_global_subset(dialog.ordered_keys())
+            else:
+                self.priority_store.set_global_order(dialog.ordered_keys())
+        except Exception as exc:
+            show_error(self, "배치 우선순위 저장 실패", exc)
+            return
+        QMessageBox.information(self, "배치 우선순위", "리몰딩 자동 배치 우선순위를 저장했습니다.")
+
+    def _start_allocation(self, keys: list[str], title: str, button: BusyButton) -> None:
+        if not keys or self._all_job is not None:
+            return
+        ordered = self._ordered_allocation_keys(keys)
+        self._allocation_result_title = title
+        self._allocation_busy_button = button
+        button.set_busy(True, "계산 중…")
+        self.all_btn.setEnabled(False)
+        self.category_all_btn.setEnabled(False)
+        self.priority_btn.setEnabled(False)
         db = str(self.repo.path)
         request_token = self.repo.state_token()
         self._all_job = run_cancellable_worker(
             self.pool,
             lambda should_cancel: allocate_owned_remoldings(
                 db,
-                keys,
+                ordered,
                 request_token,
                 should_cancel,
                 character_level_override=self._calculation_level(),
+                character_priority_order=ordered,
             ),
             on_result=self._all_ready,
             on_error=lambda error: show_error(self, "계산 실패", error),
             on_finished=self._all_finished,
+        )
+
+    def _all(self) -> None:
+        self._start_allocation(
+            self._owned_character_keys(),
+            "전체 리몰딩 자동 배치",
+            self.all_btn,
+        )
+
+    def _category_all(self) -> None:
+        category = str(self.category_filter.currentData() or "").strip()
+        if not category:
+            QMessageBox.information(self, "카테고리 자동 배치", "먼저 사용자 카테고리를 선택하세요.")
+            return
+        members = self.category_store.keys(category)
+        keys = [key for key in self._owned_character_keys() if key in members]
+        if not keys:
+            QMessageBox.information(self, "카테고리 자동 배치", "현재 카테고리에 배치할 보유 인형이 없습니다.")
+            return
+        self._start_allocation(
+            keys,
+            f"{category} · 리몰딩 자동 배치",
+            self.category_all_btn,
         )
 
     def _owned_character_keys(self) -> list[str]:
@@ -975,7 +1081,12 @@ overcap = max(0, raw level - maxLevel)</pre>
 
     def _all_finished(self) -> None:
         self._all_job = None
-        self.all_btn.set_busy(False)
+        if self._allocation_busy_button is not None:
+            self._allocation_busy_button.set_busy(False)
+        self._allocation_busy_button = None
+        self.all_btn.setEnabled(True)
+        self.category_all_btn.setEnabled(bool(self.category_filter.currentData()))
+        self.priority_btn.setEnabled(True)
 
     def _all_ready(self, payload) -> None:
         request_token, worker_start, worker_end, result = payload
@@ -995,7 +1106,7 @@ overcap = max(0, raw level - maxLevel)</pre>
         self._show_all(result)
 
     def _show_all(self, result) -> None:
-        dialog = ResultDialog("전체 리몰딩 자동 배치", self)
+        dialog = ResultDialog(self._allocation_result_title, self)
         dialog.add_title(
             f"{result.get('characters', 0)}명 · "
             f"총점 {float(result.get('total_score') or 0):,.0f}",
@@ -1012,12 +1123,13 @@ overcap = max(0, raw level - maxLevel)</pre>
             prepared,
             [
                 ("인형", "name"),
+                ("우선", "priority_text"),
                 ("배치", "allocation"),
                 ("점수", "score_text"),
                 ("목표", "target"),
             ],
             dialog,
-            sort_getters=["name", "allocation", "score", "target"],
+            sort_getters=["name", "priority", "allocation", "score", "target"],
         )
         table.setModel(model)
         configure_table_view(table)
@@ -1038,6 +1150,12 @@ overcap = max(0, raw level - maxLevel)</pre>
                 (row.get("character") or {}).get("nameKR")
                 or row.get("character_key")
                 or ""
+            ),
+            "priority": int(row.get("allocation_priority") or 0),
+            "priority_text": (
+                f"{int(row.get('allocation_priority'))}순위"
+                if row.get("allocation_priority")
+                else "—"
             ),
             "allocation": f"{len(pieces)}/{len(pieces) + missing}",
             "score": score,
