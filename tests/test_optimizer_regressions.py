@@ -7,7 +7,7 @@ from gfl2tool.models import Doll, Remolding, RemoldingSlot
 from gfl2tool.repository import Repository
 from gfl2tool.services.optimizer import EquipmentOptimizer
 
-CURRENT_GOLDEN_SHA256 = "84169a985c8072d60ea4cc7d40a4ca5aeca6ce2d338aca63cade445934d1719d"
+CURRENT_GOLDEN_SHA256 = "6f514d561b80f475fcda621fb2f53072e8bb1cbbff9944a0dcf73a819ef8507f"
 
 
 def _piece(uid: str, rid: int, specs: list[tuple[str, str, int]]) -> Remolding:

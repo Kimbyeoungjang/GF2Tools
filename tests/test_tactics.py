@@ -26,7 +26,7 @@ def test_tactic_share_round_trip_keeps_steps_markers_and_generates_new_id():
                 markers=[
                     TacticMarker(kind="unit", row=3, col=4, label="마"),
                     TacticMarker(kind="boss", row=5, col=6, width=3, height=3, label="보스"),
-                    TacticMarker(kind="arrow", row=3, col=4, to_row=4, to_col=6),
+                    TacticMarker(kind="arrow", row=3, col=4, to_row=4, to_col=6, caption="후퇴"),
                 ],
             ),
             TacticStep(name="T2", note="대기"),
@@ -42,6 +42,7 @@ def test_tactic_share_round_trip_keeps_steps_markers_and_generates_new_id():
     assert restored.show_previous is True
     assert restored.steps[0].markers[2].kind == "arrow"
     assert restored.steps[0].markers[2].to_col == 6
+    assert restored.steps[0].markers[2].caption == "후퇴"
 
 
 def test_tactic_from_dict_clamps_untrusted_grid_and_marker_bounds():
@@ -184,3 +185,32 @@ def test_tactic_store_supports_completely_empty_library(tmp_path):
     assert store.load() == []
     payload = json.loads(store.library_path.read_text(encoding="utf-8"))
     assert payload["tactics"] == []
+
+
+def test_arrow_caption_rasterizes_korean_without_qt_text_shaping():
+    from PIL import Image
+
+    from gfl2tool.arrow_labels import normalize_arrow_text, render_arrow_label_rgba
+
+    caption = normalize_arrow_text("  후퇴 후 버프  ")
+    rgba, width, height = render_arrow_label_rgba(
+        caption,
+        18,
+        (230, 120, 40, 255),
+        (255, 255, 255, 255),
+        2,
+        8,
+        4,
+        5,
+    )
+    assert caption == "후퇴 후 버프"
+    assert width > 20 and height > 10
+    image = Image.frombytes("RGBA", (width, height), rgba)
+    assert image.getbbox() is not None
+
+
+def test_arrow_caption_normalization_is_bounded():
+    from gfl2tool.arrow_labels import normalize_arrow_text
+
+    assert normalize_arrow_text("   ") == ""
+    assert len(normalize_arrow_text("가" * 40)) == 24

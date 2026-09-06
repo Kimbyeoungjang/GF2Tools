@@ -1,22 +1,21 @@
 from __future__ import annotations
 
 import math
-from functools import lru_cache
-from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QDialog, QGridLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
+from ..arrow_labels import normalize_arrow_text, render_arrow_label_rgba
 from ..settings import TacticVisualSettings
 from ..tactics import MAX_MARKERS_PER_STEP, Tactic, TacticMarker
 from . import theme
+from .fonts import export_font
 from .widgets import dialog_layout
 
 
-
 _VISUALS = TacticVisualSettings()
-_MODULE_DIR = Path(__file__).resolve().parent
+
 
 def apply_visual_settings(visuals: TacticVisualSettings | None = None) -> None:
     global _VISUALS
@@ -28,65 +27,10 @@ def _visual(name: str, default: str) -> str:
     return value or default
 
 
-
 def _color(value: str, alpha: int = 255) -> QColor:
     color = QColor(value)
     color.setAlpha(max(0, min(255, int(alpha))))
     return color
-
-@lru_cache(maxsize=1)
-def _register_embedded_export_fonts() -> tuple[str, ...]:
-    """Register bundled export fonts shipped in gfl2tool/resources/fonts."""
-    fonts_dir = _MODULE_DIR.parent / "resources" / "fonts"
-    families: list[str] = []
-    if not fonts_dir.is_dir():
-        return tuple()
-    for name in (
-        "PretendardVariable.ttf",
-        "Pretendard-Regular.ttf",
-        "Pretendard-Medium.ttf",
-        "Pretendard-SemiBold.ttf",
-        "Pretendard-Bold.ttf",
-        "Pretendard-ExtraBold.ttf",
-    ):
-        path = fonts_dir / name
-        if not path.is_file():
-            continue
-        font_id = QFontDatabase.addApplicationFont(str(path))
-        if font_id < 0:
-            continue
-        for family in QFontDatabase.applicationFontFamilies(font_id):
-            family = str(family).strip()
-            if family and family not in families:
-                families.append(family)
-    return tuple(families)
-
-
-def _export_font(*, pixel_size: float | None = None, point_size: float | None = None,
-    families: list[str] | None = None, weight: QFont.Weight = QFont.Weight.Normal,
-    bold: bool | None = None) -> QFont:
-    """Create a clean export font close to the preferred reference sheet."""
-    embedded = list(_register_embedded_export_fonts())
-    default_families = [name for name in [
-        *embedded,
-        "Pretendard Variable", "Pretendard", "SUIT Variable", "SUIT",
-        "Apple SD Gothic Neo", "Malgun Gothic", "Segoe UI",
-    ] if name]
-    font = QFont()
-    font.setFamilies(families or default_families)
-    font.setStyleHint(QFont.StyleHint.SansSerif, QFont.StyleStrategy.PreferQuality)
-    try:
-        font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
-    except AttributeError:
-        pass
-    if pixel_size is not None:
-        font.setPixelSize(max(1, int(round(pixel_size))))
-    elif point_size is not None:
-        font.setPointSizeF(max(1.0, float(point_size)))
-    font.setWeight(weight)
-    if bold is not None:
-        font.setBold(bool(bold))
-    return font
 
 
 def _board_geometry(bounds: QRect, rows: int, cols: int, *, margin: int = 12) -> QRectF:
@@ -117,98 +61,148 @@ def _cell_rect(board: QRectF, rows: int, cols: int, row: int, col: int, *, inset
     )
 
 
+def _qcolor_rgba(color: QColor) -> tuple[int, int, int, int]:
+    return color.red(), color.green(), color.blue(), color.alpha()
+
+
+def _draw_arrow_label(
+    painter: QPainter,
+    center: QPointF,
+    text: str,
+    *,
+    color: QColor,
+    background: QColor,
+    pixel_size: float,
+    line_width: float,
+) -> None:
+    """Blit a cached Pillow-rendered caption badge onto the Qt painter.
+
+    Keeping arrow text out of QPainter's font metrics/shaping path is
+    intentional.  Labelled arrows were the only tactic element that could
+    freeze both QWidget repaint and QImage export on affected Windows Qt
+    runtimes; a pre-rasterized badge makes those paths deterministic.
+    """
+    caption = normalize_arrow_text(text)
+    if not caption:
+        return
+
+    transform = painter.transform()
+    device_scale = max(1.0, abs(float(transform.m11())), abs(float(transform.m22())))
+    physical_size = max(8, int(round(pixel_size * device_scale)))
+    rgba, image_w, image_h = render_arrow_label_rgba(
+        caption,
+        physical_size,
+        _qcolor_rgba(color),
+        _qcolor_rgba(background),
+        max(1, int(round(line_width * 0.42 * device_scale))),
+        max(2, int(round(max(6.0, line_width * 1.7) * device_scale))),
+        max(1, int(round(max(3.0, line_width * 0.8) * device_scale))),
+        max(2, int(round(5.0 * device_scale))),
+    )
+    if not rgba or image_w <= 0 or image_h <= 0:
+        return
+
+    image = QImage(
+        rgba,
+        image_w,
+        image_h,
+        image_w * 4,
+        QImage.Format.Format_RGBA8888,
+    ).copy()
+    logical_w = image_w / device_scale
+    logical_h = image_h / device_scale
+    target = QRectF(
+        center.x() - logical_w / 2.0,
+        center.y() - logical_h / 2.0,
+        logical_w,
+        logical_h,
+    )
+    painter.drawImage(target, image)
+
+
 def _draw_arrow(
     painter: QPainter,
     start: QPointF,
     end: QPointF,
     *,
     alpha: int = 255,
-    label: str = "",
-    caption: str = "",
+    text: str = "",
     color: QColor | None = None,
     background: QColor | None = None,
     width: float = 3.0,
 ) -> None:
-    line_color = QColor(color) if color is not None else _color(_visual("arrow", theme.ACCENT), alpha)
-    line_color.setAlpha(max(0, min(255, int(alpha))))
-    painter.setPen(QPen(line_color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    painter.drawLine(start, end)
+    """Draw a line/arrowhead and an optional rasterized user caption."""
     dx = end.x() - start.x()
     dy = end.y() - start.y()
     length = math.hypot(dx, dy)
     if length < 1:
         return
-    ux, uy = dx / length, dy / length
-    px, py = -uy, ux
-    size = max(10.0, min(24.0, length * 0.20))
-    base = QPointF(end.x() - ux * size, end.y() - uy * size)
-    poly = QPolygonF([
-        end,
-        QPointF(base.x() + px * size * 0.50, base.y() + py * size * 0.50),
-        QPointF(base.x() - px * size * 0.50, base.y() - py * size * 0.50),
-    ])
-    painter.setBrush(line_color)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.drawPolygon(poly)
 
-    note = str(caption or "").strip()[:16]
-    if note:
-        normal_x, normal_y = -uy, ux
-        center = QPointF(
-            start.x() + dx * 0.58 + normal_x * max(12.0, width * 3.0),
-            start.y() + dy * 0.58 + normal_y * max(12.0, width * 3.0),
+    painter.save()
+    try:
+        safe_alpha = max(0, min(255, int(alpha)))
+        line_color = (
+            QColor(color)
+            if color is not None
+            else _color(_visual("arrow", theme.ACCENT), safe_alpha)
         )
-        font = _export_font(pixel_size=max(11.0, min(15.0, length * 0.085)), weight=QFont.Weight.Medium)
-        painter.setFont(font)
-        metrics = painter.fontMetrics()
-        text_w = metrics.horizontalAdvance(note)
-        text_h = metrics.height()
-        pad_x = 7.0
-        pad_y = 4.0
-        badge = QRectF(
-            center.x() - text_w / 2 - pad_x,
-            center.y() - text_h / 2 - pad_y,
-            text_w + pad_x * 2,
-            text_h + pad_y * 2,
+        line_color.setAlpha(safe_alpha)
+        painter.setPen(
+            QPen(
+                line_color,
+                width,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
         )
-        fill = QColor(background) if background is not None else QColor(_visual("background", theme.PANEL))
-        fill.setAlpha(max(232, int(alpha)))
-        painter.setBrush(fill)
-        painter.setPen(QPen(line_color, max(1.1, width * 0.45)))
-        painter.drawRoundedRect(badge, 6.0, 6.0)
-        painter.setPen(line_color)
-        painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, note)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawLine(start, end)
 
-    number = str(label or "").strip()
-    if number:
-        radius = max(8.0, min(13.0, length * 0.11))
-        center = QPointF(
-            start.x() + dx * 0.28,
-            start.y() + dy * 0.28,
+        ux, uy = dx / length, dy / length
+        px, py = -uy, ux
+        size = max(10.0, min(24.0, length * 0.20))
+        base = QPointF(end.x() - ux * size, end.y() - uy * size)
+        poly = QPolygonF([
+            end,
+            QPointF(base.x() + px * size * 0.50, base.y() + py * size * 0.50),
+            QPointF(base.x() - px * size * 0.50, base.y() - py * size * 0.50),
+        ])
+        painter.setBrush(line_color)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawPolygon(poly)
+
+        caption = normalize_arrow_text(text)
+        if not caption:
+            return
+        center = QPointF(start.x() + dx * 0.52, start.y() + dy * 0.52)
+        fill = (
+            QColor(background)
+            if background is not None
+            else QColor(_visual("background", theme.PANEL))
         )
-        fill = QColor(background) if background is not None else QColor(_visual("background", theme.PANEL))
-        fill.setAlpha(max(220, int(alpha)))
-        painter.setBrush(fill)
-        painter.setPen(QPen(line_color, max(1.5, width * 0.62)))
-        painter.drawEllipse(center, radius, radius)
-        font = QFont(painter.font())
-        font.setBold(True)
-        font.setPointSizeF(max(7.0, radius * 0.86))
-        painter.setFont(font)
-        painter.setPen(line_color)
-        painter.drawText(
-            QRectF(center.x() - radius, center.y() - radius, radius * 2, radius * 2),
-            Qt.AlignmentFlag.AlignCenter,
-            number[:2],
+        fill.setAlpha(max(232, safe_alpha))
+        _draw_arrow_label(
+            painter,
+            center,
+            caption,
+            color=line_color,
+            background=fill,
+            pixel_size=max(10.0, min(16.0, length * 0.09)),
+            line_width=width,
         )
+    finally:
+        painter.restore()
 
 
-def _arrow_marker_label(marker: TacticMarker, ordinal: int) -> str:
-    """Return an explicit 1-5 arrow order, with a legacy insertion-order fallback."""
-    label = str(marker.label or "").strip()
+def _arrow_marker_text(marker: TacticMarker) -> str:
+    """Return user text while hiding legacy 1-5 arrow-order labels."""
+    caption = normalize_arrow_text(marker.caption)
+    if caption:
+        return caption
+    label = normalize_arrow_text(marker.label)
     if label in {"1", "2", "3", "4", "5"}:
-        return label
-    return str(((max(1, int(ordinal)) - 1) % 5) + 1)
+        return ""
+    return label
 
 
 def _draw_cover(painter: QPainter, rect: QRectF, edges: str, *, alpha: int = 255) -> None:
@@ -271,17 +265,15 @@ def draw_tactic_step(
         painter.restore()
 
     step = tactic.steps[index]
-    arrow_ordinal = 0
     for marker in step.markers:
         if marker.kind == "arrow":
-            arrow_ordinal += 1
             end_row = marker.to_row if marker.to_row is not None else marker.row
             end_col = marker.to_col if marker.to_col is not None else marker.col
             _draw_arrow(
                 painter,
                 _cell_center(board, rows, cols, marker.row, marker.col),
                 _cell_center(board, rows, cols, end_row, end_col),
-                label=_arrow_marker_label(marker, arrow_ordinal),
+                text=_arrow_marker_text(marker),
             )
             continue
         rect = QRectF(
@@ -359,7 +351,6 @@ class TacticGridWidget(QWidget):
         self.unit_key = ""
         self.summon_label = "*"
         self.custom_label = ""
-        self.arrow_label = "1"
         self.arrow_caption = ""
         self.boss_size = (3, 3)
         self._arrow_start: tuple[int, int] | None = None
@@ -784,7 +775,7 @@ class TacticGridWidget(QWidget):
                     col=start_col,
                     to_row=row,
                     to_col=col,
-                    label=(self.arrow_label if self.arrow_label in {"1", "2", "3", "4", "5"} else "1"),
+                    label="",
                     caption=(str(self.arrow_caption or "").strip()[:24]),
                 )
             )
@@ -909,10 +900,8 @@ def _export_draw_step(painter: QPainter, tactic: Tactic, step_index: int, bounds
         painter.drawLine(QPointF(board.left(), y), QPointF(board.right(), y))
 
     step = tactic.steps[step_index]
-    arrow_ordinal = 0
     for marker in step.markers:
         if marker.kind == "arrow":
-            arrow_ordinal += 1
             end_row = marker.to_row if marker.to_row is not None else marker.row
             end_col = marker.to_col if marker.to_col is not None else marker.col
             painter.save()
@@ -922,7 +911,7 @@ def _export_draw_step(painter: QPainter, tactic: Tactic, step_index: int, bounds
                 painter,
                 start,
                 end,
-                label=_arrow_marker_label(marker, arrow_ordinal),
+                text=_arrow_marker_text(marker),
                 color=QColor(_visual("arrow", theme.EXPORT_ARROW)),
                 background=QColor(theme.EXPORT_BACKGROUND),
                 width=max(3.0, min(cw, ch) * 0.055),
@@ -966,7 +955,7 @@ def _export_draw_step(painter: QPainter, tactic: Tactic, step_index: int, bounds
         if marker.kind == "boss":
             painter.fillRect(rect, QColor(_visual("boss", theme.EXPORT_BOSS)))
             painter.setPen(QColor(_visual("text", theme.EXPORT_TEXT)))
-            font = _export_font(
+            font = export_font(
                 pixel_size=max(12.0, min(rect.width(), rect.height()) * 0.235),
                 weight=QFont.Weight.Bold,
             )
@@ -989,17 +978,17 @@ def _export_draw_step(painter: QPainter, tactic: Tactic, step_index: int, bounds
             # the normal unit-label weight and is deliberately special-cased.
             scale = 0.62 if label.strip() == "*" else 0.44
             summon_scale = 0.62 if label.strip() == "*" else 0.48
-            font = _export_font(
+            font = export_font(
                 pixel_size=max(13.0, min(cw, ch) * summon_scale),
                 weight=QFont.Weight.Black,
             )
         elif marker.kind == "custom":
-            font = _export_font(
+            font = export_font(
                 pixel_size=max(11.0, min(cw, ch) * 0.56),
                 weight=QFont.Weight.DemiBold,
             )
         else:
-            font = _export_font(
+            font = export_font(
                 pixel_size=max(11.0, min(cw, ch) * 0.56),
                 weight=QFont.Weight.DemiBold,
             )
@@ -1067,7 +1056,7 @@ def _draw_cycle_summary(painter: QPainter, tactic: Tactic, rect: QRect) -> None:
     width = rect.width() - 24
     row_h = max(31, min(48, (rect.height() - 28) // rows))
     label_w = 45
-    small = _export_font(pixel_size=13, weight=QFont.Weight.Medium)
+    small = export_font(pixel_size=13, weight=QFont.Weight.Medium)
     for index, step in enumerate(tactic.steps):
         y = top + index * row_h
         if y + row_h > rect.bottom() - 4:
@@ -1148,7 +1137,7 @@ def render_tactic_sheet(
     painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
     painter.scale(scale, scale)
 
-    title_font = _export_font(pixel_size=34, weight=QFont.Weight.Bold)
+    title_font = export_font(pixel_size=34, weight=QFont.Weight.Bold)
     painter.setFont(title_font)
     painter.setPen(QColor(theme.EXPORT_TEXT))
     title_text = tactic.title + (f" · {tactic.category}" if tactic.category.strip() else "")
@@ -1178,7 +1167,7 @@ def render_tactic_sheet(
             cycle_rect = QRect(left + 8, top + panel_h - 42, panel_w - 16, 32)
             painter.setPen(QColor(theme.EXPORT_BORDER))
             painter.drawRect(cycle_rect)
-            cycle_font = _export_font(pixel_size=14, weight=QFont.Weight.Medium)
+            cycle_font = export_font(pixel_size=14, weight=QFont.Weight.Medium)
             painter.setFont(cycle_font)
             painter.setPen(QColor(theme.EXPORT_TEXT))
             painter.drawText(
@@ -1196,7 +1185,7 @@ def render_tactic_sheet(
         _draw_cycle_summary(painter, tactic, QRect(left, top, panel_w, panel_h))
 
     specs_top = content_top + grid_h + margin
-    small_caps = _export_font(pixel_size=14, weight=QFont.Weight.Bold)
+    small_caps = export_font(pixel_size=14, weight=QFont.Weight.Bold)
     small_caps.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.1)
     painter.setFont(small_caps)
     painter.setPen(QColor(theme.EXPORT_MUTED))
@@ -1211,7 +1200,7 @@ def render_tactic_sheet(
     headers = ("인형 / 돌파", "무기", "고유키", "도약키", "공용키", "비고")
     painter.setPen(QColor(theme.EXPORT_BORDER))
     painter.drawLine(table_left, table_top + 28, table_left + table_w, table_top + 28)
-    header_font = _export_font(pixel_size=12, weight=QFont.Weight.Medium)
+    header_font = export_font(pixel_size=12, weight=QFont.Weight.Medium)
     painter.setFont(header_font)
     x = table_left
     for label, col_w in zip(headers, col_widths):
@@ -1219,7 +1208,7 @@ def render_tactic_sheet(
         painter.drawText(QRect(x + 8, table_top, col_w - 12, 28), Qt.AlignmentFlag.AlignVCenter, label)
         x += col_w
 
-    row_font = _export_font(pixel_size=14, weight=QFont.Weight.Medium)
+    row_font = export_font(pixel_size=14, weight=QFont.Weight.Medium)
     y = table_top + 28
     for row_idx, row_h in enumerate(row_heights):
         painter.setPen(QColor(theme.EXPORT_BORDER))

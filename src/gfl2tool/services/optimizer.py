@@ -194,6 +194,7 @@ class _RemoldingAllocationPlanner:
         self._prepare_scores()
         allocations = self._search_best_allocation()
         allocations = self._saturation_rebalance(allocations)
+        allocations = self._global_swap_rebalance(allocations)
         return self._build_result(allocations)
 
     def _prepare_targets(self) -> None:
@@ -310,6 +311,16 @@ class _RemoldingAllocationPlanner:
             score_cache[key] = {str(r["uid"]): r for r in scored_rows}
         self.score_cache = score_cache
 
+    @staticmethod
+    def _allocated_contributions(
+        pieces: list[dict[str, Any]], field: str
+    ) -> dict[str, int]:
+        totals: dict[str, int] = defaultdict(int)
+        for piece in pieces:
+            for name, value in dict(piece.get(field) or {}).items():
+                totals[str(name)] += max(0, int(value or 0))
+        return dict(totals)
+
     def _evaluate_resource(
         self,
         node: tuple[str, int],
@@ -318,62 +329,113 @@ class _RemoldingAllocationPlanner:
         goal_weights: dict[str, dict[str, float]],
         phenomenon_weights: dict[str, dict[str, float]],
         *,
+        allocated: list[dict[str, Any]] | None = None,
         explain: bool,
     ) -> float | tuple[float, str]:
+        """Score the *marginal* value of one physical remolding.
+
+        A resource is evaluated against levels already assigned to the same
+        character.  This is important because both the Lv.60 phenomenon gate
+        and user option targets saturate: once a deficit is filled, later pieces
+        must stop receiving credit for the same excess.  The requested
+        phenomenon stage (normally Lv.60 꽃) is structural and therefore comes
+        first; user option targets are optimized only inside phenomenon-safe
+        choices, with the ordinary recommendation score as the final tie-break.
+        """
         key, _slot = node
         scored = self.score_cache[key].get(resource["uid"])
         if not scored:
             return (-1e12, "점수 없음") if explain else -1e12
+
         planner = float(scored["score"])
-        objective = planner
+        current_pieces = allocated or []
+        current_options = self._allocated_contributions(current_pieces, "level_contributions")
+        current_factors = self._allocated_contributions(current_pieces, "factor_contributions")
         notes: list[str] | None = ["리몰딩 추천 캐릭터별 점수"] if explain else None
 
-        pheno_goal = self.phenomenon_goal.get(key, {})
-        if pheno_goal:
-            pheno_score = 0.0
-            pheno_labels: list[str] | None = [] if explain else None
-            for factor_key, target_level in pheno_goal.items():
-                contribution = int(resource.get("factor_contributions", {}).get(factor_key, 0))
-                if contribution <= 0:
-                    continue
-                dynamic = float(phenomenon_weights.get(key, {}).get(factor_key, 1.0))
-                useful = min(contribution, max(1, int(target_level)))
-                pheno_score += useful * dynamic
-                if pheno_labels is not None:
-                    pheno_labels.append(f"{factor_key} +{useful}")
-            objective += pheno_score * 1e12
-            if notes is not None and pheno_labels:
-                notes.append(
-                    f"현상 {self.phenomenon_goal_stage.get(key)} 기여 " + ", ".join(pheno_labels)
+        char_targets = self.targets.get(key, {})
+        target_score = 0.0
+        labels: list[str] | None = [] if explain else None
+        for option_key, spec in char_targets.items():
+            contribution = int(resource.get("level_contributions", {}).get(option_key, 0))
+            if contribution <= 0:
+                continue
+            target = max(0, int(spec["level"]))
+            achieved = max(0, int(current_options.get(option_key, 0)))
+            remaining = max(0, target - achieved)
+            useful = min(contribution, remaining)
+            if useful <= 0:
+                continue
+            priority = int(spec["priority"])
+            dynamic = float(goal_weights.get(key, {}).get(option_key, 1.0))
+            group_weight = float(self.importance.get(priority, 1.0))
+            user_weight = max(0.0, float(spec.get("weight", 100))) / 100.0
+            target_score += useful * dynamic * group_weight * user_weight
+            if labels is not None:
+                labels.append(
+                    f"{option_key} +{useful}/{remaining} · 가중치 {int(spec.get('weight', 100))}"
                 )
 
-        char_targets = self.targets.get(key, {})
-        if char_targets:
-            goal = 0.0
-            labels: list[str] | None = [] if explain else None
-            for option_key, spec in char_targets.items():
-                contribution = int(resource["level_contributions"].get(option_key, 0))
-                if contribution <= 0:
-                    continue
-                target = int(spec["level"])
-                priority = int(spec["priority"])
-                dynamic = float(goal_weights.get(key, {}).get(option_key, 1.0))
-                group_weight = float(self.importance.get(priority, 1.0))
-                user_weight = max(0.0, float(spec.get("weight", 100))) / 100.0
-                useful = min(contribution, target)
-                goal += useful * dynamic * group_weight * user_weight
-                if labels is not None:
-                    labels.append(
-                        f"{option_key} +{useful} · 가중치 {int(spec.get('weight', 100))}"
-                    )
-            objective += goal * 1e3
-            if notes is not None and labels:
-                notes.append("목표 기여 " + ", ".join(labels[:4]))
-        elif factor in self.priority_factors.get(key, set()) and planner > 0:
-            objective = planner * self.priority_multiplier
-            if notes is not None:
-                notes.append(f"{factor} 우선 배분 ×{self.priority_multiplier:g}")
+        pheno_goal = self.phenomenon_goal.get(key, {})
+        pheno_score = 0.0
+        pheno_labels: list[str] | None = [] if explain else None
+        for factor_key, target_level in pheno_goal.items():
+            contribution = int(resource.get("factor_contributions", {}).get(factor_key, 0))
+            if contribution <= 0:
+                continue
+            target_level = max(0, int(target_level))
+            achieved = max(0, int(current_factors.get(factor_key, 0)))
+            remaining = max(0, target_level - achieved)
+            useful = min(contribution, remaining)
+            if useful <= 0:
+                continue
+            dynamic = float(phenomenon_weights.get(key, {}).get(factor_key, 1.0))
+            # Every required phenomenon factor is a hard part of the same gate.
+            # Comparing raw levels (for example Sentinel 18 vs Bulwark 5) makes
+            # the numerically larger requirement dominate even though missing
+            # *either* factor prevents Lv.60 꽃.  Score normalized completion
+            # instead, and emphasize the currently weakest deficit.
+            completion = useful / max(1.0, float(target_level))
+            deficit_ratio = remaining / max(1.0, float(target_level))
+            balance_boost = 1.0 + 4.0 * deficit_ratio
+            pheno_score += completion * dynamic * balance_boost
+            if pheno_labels is not None:
+                pheno_labels.append(f"{factor_key} +{useful}/{remaining}")
 
+        if char_targets:
+            # The phenomenon gate is the equipment structure: at calculation
+            # Lv.60 the six pieces should reach 꽃 before secondary option
+            # targets are pursued.  Both terms are residual/saturation-aware.
+            objective = pheno_score * 1e12 + target_score * 1e6 + planner
+        else:
+            # Keep the established non-target allocator semantics untouched.
+            # This hotfix only changes characters that have explicit target
+            # specs, so ordinary automatic allocations remain stable.
+            objective = planner + pheno_score * 1e12
+            if factor in self.priority_factors.get(key, set()) and planner > 0:
+                objective = planner * self.priority_multiplier
+
+        if notes is not None and labels:
+            notes.append("남은 목표 기여 " + ", ".join(labels[:4]))
+        if notes is not None and pheno_labels:
+            if char_targets or allocated:
+                notes.append(
+                    f"현상 {self.phenomenon_goal_stage.get(key)} 남은 기여 "
+                    + ", ".join(pheno_labels)
+                )
+            else:
+                plain = [part.split("/", 1)[0] for part in pheno_labels]
+                notes.append(
+                    f"현상 {self.phenomenon_goal_stage.get(key)} 기여 "
+                    + ", ".join(plain)
+                )
+        if (
+            notes is not None
+            and not char_targets
+            and factor in self.priority_factors.get(key, set())
+            and planner > 0
+        ):
+            notes.append(f"{factor} 우선 배분 ×{self.priority_multiplier:g}")
         if key in self.priority_character_keys and objective > 0:
             objective += 1e-3
             if notes is not None:
@@ -387,50 +449,134 @@ class _RemoldingAllocationPlanner:
         goal_weights: dict[str, dict[str, float]],
         phenomenon_weights: dict[str, dict[str, float]],
     ) -> dict[str, list[dict[str, Any]]]:
+        """Assign one slot per character at a time using residual deficits.
+
+        A single Hungarian pass used to create several nodes for the same
+        character.  Every one of those nodes saw the same empty state, so both
+        phenomenon factors and option targets could be overstacked.  Assigning
+        slot rounds sequentially means later slots see what earlier slots already
+        satisfied and spend value on the remaining Lv.60 gate first, then on
+        secondary option targets.
+        """
+        if not any(self.targets.values()) and not any(self.phenomenon_goal.values()):
+            # Only a character set with no phenomenon table and no explicit
+            # targets can use the old single-pass fast path.  Recognized dolls
+            # always use residual slot rounds: phenomenon requirements saturate
+            # just like option targets, so evaluating all six empty slots at once
+            # can overstack one factor and miss a feasible Lv.60 gate.
+            allocations: dict[str, list[dict[str, Any]]] = {k: [] for k in self.keys}
+            for factor in _REMOLDING_FACTORS:
+                _raise_if_cancelled(self.should_cancel)
+                nodes: list[tuple[str, int]] = []
+                for key in self.keys:
+                    count = next(
+                        (
+                            int(x["count"])
+                            for x in self.characters[key].get("slotDistribution", [])
+                            if x["factorType"] == factor
+                        ),
+                        0,
+                    )
+                    nodes.extend((key, slot) for slot in range(count))
+                resources = self.pieces_by_factor.get(factor, [])
+                if not nodes or not resources:
+                    continue
+                chosen, meta = self.optimizer._assign_unique(
+                    nodes,
+                    resources,
+                    lambda node, resource: self._evaluate_resource(
+                        node, resource, factor, goal_weights, phenomenon_weights, explain=False
+                    ),
+                    allow_nonpositive=True,
+                    detail_scorer=lambda node, resource: self._evaluate_resource(
+                        node, resource, factor, goal_weights, phenomenon_weights, explain=True
+                    ),
+                    should_cancel=self.should_cancel,
+                )
+                for i, resource in chosen.items():
+                    key, factor_slot = nodes[i]
+                    scored = self.score_cache[key][resource["uid"]]
+                    objective_score, objective_note = meta[i]
+                    allocations[key].append({
+                        **resource,
+                        "score": scored["score"],
+                        "score_detail": scored,
+                        "factor_slot": factor_slot + 1,
+                        "priority_applied": factor in self.priority_factors.get(key, set()),
+                        "allocation_objective": objective_score,
+                        "allocation_note": objective_note,
+                    })
+            return allocations
+
         allocations: dict[str, list[dict[str, Any]]] = {k: [] for k in self.keys}
+        used_uids: set[str] = set()
         for factor in _REMOLDING_FACTORS:
             _raise_if_cancelled(self.should_cancel)
-            nodes: list[tuple[str, int]] = []
+            slot_counts: dict[str, int] = {}
             for key in self.keys:
-                char = self.characters[key]
-                count = next(
+                slot_counts[key] = next(
                     (
                         int(x["count"])
-                        for x in char.get("slotDistribution", [])
+                        for x in self.characters[key].get("slotDistribution", [])
                         if x["factorType"] == factor
                     ),
                     0,
                 )
-                nodes.extend((key, slot) for slot in range(count))
-            resources = self.pieces_by_factor.get(factor, [])
-            if not nodes or not resources:
+            max_count = max(slot_counts.values(), default=0)
+            if max_count <= 0:
                 continue
 
-            chosen, meta = self.optimizer._assign_unique(
-                nodes,
-                resources,
-                lambda node, resource: self._evaluate_resource(
-                    node, resource, factor, goal_weights, phenomenon_weights, explain=False
-                ),
-                allow_nonpositive=True,
-                detail_scorer=lambda node, resource: self._evaluate_resource(
-                    node, resource, factor, goal_weights, phenomenon_weights, explain=True
-                ),
-                should_cancel=self.should_cancel,
-            )
-            for i, resource in chosen.items():
-                key, slot = nodes[i]
-                scored = self.score_cache[key][resource["uid"]]
-                objective_score, objective_note = meta[i]
-                allocations[key].append({
-                    **resource,
-                    "score": scored["score"],
-                    "score_detail": scored,
-                    "factor_slot": slot + 1,
-                    "priority_applied": factor in self.priority_factors.get(key, set()),
-                    "allocation_objective": objective_score,
-                    "allocation_note": objective_note,
-                })
+            for slot in range(max_count):
+                _raise_if_cancelled(self.should_cancel)
+                nodes = [(key, slot) for key in self.keys if slot_counts.get(key, 0) > slot]
+                resources = [
+                    piece for piece in self.pieces_by_factor.get(factor, [])
+                    if str(piece.get("uid") or "") not in used_uids
+                ]
+                if not nodes or not resources:
+                    continue
+
+                chosen, meta = self.optimizer._assign_unique(
+                    nodes,
+                    resources,
+                    lambda node, resource: self._evaluate_resource(
+                        node,
+                        resource,
+                        factor,
+                        goal_weights,
+                        phenomenon_weights,
+                        allocated=allocations[node[0]],
+                        explain=False,
+                    ),
+                    allow_nonpositive=True,
+                    detail_scorer=lambda node, resource: self._evaluate_resource(
+                        node,
+                        resource,
+                        factor,
+                        goal_weights,
+                        phenomenon_weights,
+                        allocated=allocations[node[0]],
+                        explain=True,
+                    ),
+                    should_cancel=self.should_cancel,
+                )
+                for i, resource in chosen.items():
+                    key, factor_slot = nodes[i]
+                    uid = str(resource.get("uid") or "")
+                    if not uid or uid in used_uids:
+                        continue
+                    scored = self.score_cache[key][uid]
+                    objective_score, objective_note = meta[i]
+                    allocations[key].append({
+                        **resource,
+                        "score": scored["score"],
+                        "score_detail": scored,
+                        "factor_slot": factor_slot + 1,
+                        "priority_applied": factor in self.priority_factors.get(key, set()),
+                        "allocation_objective": objective_score,
+                        "allocation_note": objective_note,
+                    })
+                    used_uids.add(uid)
         return allocations
 
     def _status_summaries(
@@ -448,78 +594,124 @@ class _RemoldingAllocationPlanner:
         }
         return pheno_status_by_key, target_status_by_key
 
+    def _target_priority_metric(
+        self,
+        keys: Iterable[str],
+        target_status_by_key: dict[str, list[dict[str, Any]]],
+        priority: int,
+    ) -> tuple[int, int, int, int]:
+        """Return target progress without rewarding levels beyond the requested goal.
+
+        ``display_level`` is capped by an option's game maximum, not by the user's
+        target.  Using it for excess detection made an option such as 공격 강화
+        Lv.6 look exactly satisfied even when four +3 pieces pushed the raw total
+        to Lv.12.  The optimizer now evaluates only useful levels up to the target
+        and treats raw levels above the target as overcap that should be replaced
+        when another target can be improved.
+        """
+        met = 0
+        weighted = 0
+        capped = 0
+        excess = 0
+        for key in keys:
+            specs = self.targets.get(key, {})
+            for row in target_status_by_key.get(key, []):
+                if int(row.get("priority") or 1) != int(priority):
+                    continue
+                target = max(0, int(row.get("target_level") or 0))
+                raw = max(0, int(row.get("raw_level") or row.get("display_level") or 0))
+                useful = min(raw, target)
+                spec = specs.get(str(row.get("option_key") or ""), {})
+                weight = max(0, int(spec.get("weight", 100) or 0))
+                met += int(raw >= target and target > 0)
+                weighted += useful * weight
+                capped += useful
+                excess += max(0, raw - target)
+        return met, weighted, capped, -excess
+
+    def _phenomenon_metric(
+        self,
+        keys: Iterable[str],
+        pheno_status_by_key: dict[str, dict[str, Any]],
+    ) -> tuple[int, int, int, int, int]:
+        """Compare Lv.60/desired phenomenon progress before secondary targets.
+
+        The bottleneck component is intentionally ahead of raw progress.  A
+        character at Sentinel 18/18 and Vanguard 0/6 must prefer redistributing
+        levels toward Vanguard even when a one-piece change temporarily leaves
+        the same total capped progress.  This removes local-search plateaus that
+        previously left a feasible Lv.60 꽃 unfinished.
+        """
+        desired_met = 0
+        bottleneck_sum = 0
+        factors_met = 0
+        stage_sum = 0
+        progress = 0
+        for key in keys:
+            status = pheno_status_by_key[key]
+            desired = status.get("desired") or {}
+            desired_met += int(bool(desired.get("active")))
+            stage_sum += int(status.get("highest_index", -1)) + 1
+            factor_levels = status.get("factor_levels") or {}
+            ratios: list[int] = []
+            for factor_key, need in self.phenomenon_goal.get(key, {}).items():
+                need = max(1, int(need))
+                level = max(0, int(factor_levels.get(factor_key, 0)))
+                useful = min(level, need)
+                progress += useful
+                factors_met += int(level >= need)
+                ratios.append((useful * 10_000) // need)
+            # No factor requirement means there is no structural gate to repair.
+            if ratios:
+                bottleneck_sum += min(ratios)
+        return desired_met, bottleneck_sum, factors_met, stage_sum, progress
+
     def _allocation_metric(
         self,
         allocations: dict[str, list[dict[str, Any]]],
         pheno_status_by_key: dict[str, dict[str, Any]],
         target_status_by_key: dict[str, list[dict[str, Any]]],
     ) -> tuple[Any, ...]:
-        pheno_desired_met = 0
-        pheno_stage_sum = 0
-        pheno_progress = 0
-        for key in self.keys:
-            status = pheno_status_by_key[key]
-            desired = status.get("desired") or {}
-            pheno_desired_met += int(bool(desired.get("active")))
-            pheno_stage_sum += int(status.get("highest_index", -1)) + 1
-            factor_levels = status.get("factor_levels") or {}
-            for factor_key, need in self.phenomenon_goal.get(key, {}).items():
-                pheno_progress += min(int(factor_levels.get(factor_key, 0)), int(need))
+        pheno_metric = self._phenomenon_metric(self.keys, pheno_status_by_key)
 
         priority_metric: list[int] = []
         for priority in self.priorities:
-            met = 0
-            capped = 0
-            for key in self.keys:
-                for row in target_status_by_key[key]:
-                    if int(row.get("priority") or 1) != priority:
-                        continue
-                    met += int(bool(row["met"]))
-                    capped += min(int(row["display_level"]), int(row["target_level"]))
-            priority_metric.extend([met, capped])
+            priority_metric.extend(
+                self._target_priority_metric(self.keys, target_status_by_key, priority)
+            )
 
-        favorite_pheno_met = 0
-        favorite_stage_sum = 0
-        favorite_progress = 0
+        favorite_pheno_metric = (0, 0, 0, 0, 0)
         favorite_target_metric: list[int] = []
         if self.priority_character_keys:
-            for key in self.keys:
-                if key not in self.priority_character_keys:
-                    continue
-                status = pheno_status_by_key[key]
-                desired = status.get("desired") or {}
-                favorite_pheno_met += int(bool(desired.get("active")))
-                favorite_stage_sum += int(status.get("highest_index", -1)) + 1
-                factor_levels = status.get("factor_levels") or {}
-                for factor_key, need in self.phenomenon_goal.get(key, {}).items():
-                    favorite_progress += min(int(factor_levels.get(factor_key, 0)), int(need))
+            favorite_pheno_metric = self._phenomenon_metric(
+                self.priority_character_keys,
+                pheno_status_by_key,
+            )
             for priority in self.priorities:
-                met = 0
-                capped = 0
-                for key in self.priority_character_keys:
-                    if key not in allocations:
-                        continue
-                    for row in target_status_by_key[key]:
-                        if int(row.get("priority") or 1) != priority:
-                            continue
-                        met += int(bool(row["met"]))
-                        capped += min(int(row["display_level"]), int(row["target_level"]))
-                favorite_target_metric.extend([met, capped])
+                favorite_target_metric.extend(
+                    self._target_priority_metric(
+                        self.priority_character_keys,
+                        target_status_by_key,
+                        priority,
+                    )
+                )
 
         planner_total = sum(
             sum(float(x["score"]) for x in allocations[key]) for key in self.keys
         )
-        return (
-            pheno_desired_met,
-            pheno_stage_sum,
-            pheno_progress,
-            *priority_metric,
-            favorite_pheno_met,
-            favorite_stage_sum,
-            favorite_progress,
-            *favorite_target_metric,
-            planner_total,
-        )
+        if any(self.targets.values()):
+            # Formation policy is lexicographic: first make as many requested
+            # phenomenon stages (normally Lv.60 꽃) active as possible, then
+            # maximize closeness to those gates.  Only after that do explicit
+            # option targets and their priorities participate.
+            return (
+                *pheno_metric,
+                *favorite_pheno_metric,
+                *priority_metric,
+                *favorite_target_metric,
+                planner_total,
+            )
+        return (*pheno_metric, *favorite_pheno_metric, planner_total)
 
     def _update_dynamic_weights(
         self,
@@ -534,22 +726,25 @@ class _RemoldingAllocationPlanner:
             for factor_key, target in self.phenomenon_goal.get(key, {}).items():
                 target = max(1, int(target))
                 achieved = int(factor_levels.get(factor_key, 0))
-                current = pheno_weights[key].get(factor_key, 1.0)
-                if achieved < target:
-                    current *= 1.0 + (target - achieved) / target
-                elif achieved > target:
-                    current *= max(0.25, target / max(1, achieved))
+                # Recompute from the current normalized deficit instead of
+                # multiplying history forever.  This converges faster and avoids
+                # oscillation between factors with very different raw thresholds.
+                deficit_ratio = max(0.0, (target - achieved) / target)
+                if deficit_ratio > 0:
+                    current = 1.0 + 12.0 * deficit_ratio
                 else:
-                    current *= 0.80
-                pheno_weights[key][factor_key] = max(0.05, min(current, 256.0))
+                    current = 0.20
+                pheno_weights[key][factor_key] = current
             for row in target_status_by_key[key]:
                 target = max(1, int(row["target_level"]))
-                achieved = int(row["display_level"])
+                # Use the uncapped level here.  ``display_level`` cannot reveal
+                # overstack once it reaches an option's max level.
+                achieved = int(row.get("raw_level") or row.get("display_level") or 0)
                 current = weights[key].get(row["option_key"], 1.0)
                 if achieved < target:
                     current *= 1.0 + (target - achieved) / target
                 elif achieved > target:
-                    current *= max(0.30, target / achieved)
+                    current *= max(0.20, target / max(1, achieved))
                 else:
                     current *= 0.82
                 weights[key][row["option_key"]] = max(0.05, min(current, 128.0))
@@ -593,31 +788,18 @@ class _RemoldingAllocationPlanner:
             pieces,
             character_level=self.character_levels[char_key],
         )
-        desired = pheno.get("desired") or {}
-        factor_levels = pheno.get("factor_levels") or {}
-        pheno_capped = sum(
-            min(int(factor_levels.get(factor_key, 0)), int(need))
-            for factor_key, need in self.phenomenon_goal.get(char_key, {}).items()
-        )
         status = self.recommendation.target_status(pieces, self.targets.get(char_key, {}))
         local_prios = sorted({int(x.get("priority") or 1) for x in status})
-        parts: list[Any] = [
-            int(bool(desired.get("active"))),
-            int(pheno.get("highest_index", -1)) + 1,
-            pheno_capped,
-        ]
+        status_by_key = {char_key: status}
+        target_parts: list[Any] = []
         for priority in local_prios:
-            rows = [x for x in status if int(x.get("priority") or 1) == priority]
-            met = sum(1 for x in rows if x.get("met"))
-            capped = sum(
-                min(int(x.get("display_level") or 0), int(x.get("target_level") or 0))
-                for x in rows
+            target_parts.extend(
+                self._target_priority_metric((char_key,), status_by_key, priority)
             )
-            excess = sum(
-                max(0, int(x.get("display_level") or 0) - int(x.get("target_level") or 0))
-                for x in rows
-            )
-            parts.extend((met, capped, -excess))
+        pheno_parts = list(
+            self._phenomenon_metric((char_key,), {char_key: pheno})
+        )
+        parts = pheno_parts + target_parts if self.targets.get(char_key) else pheno_parts
         planner = sum(float(x.get("score") or 0) for x in pieces)
         parts.append(planner)
         result = tuple(parts)
@@ -720,6 +902,77 @@ class _RemoldingAllocationPlanner:
             if not changed:
                 break
         return allocations
+
+    def _global_swap_rebalance(
+        self, allocations: dict[str, list[dict[str, Any]]]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Repair target overstack by exchanging already-owned formation pieces.
+
+        The earlier saturation pass can replace a piece only with an unassigned
+        inventory item.  A full formation normally consumes nearly every useful
+        piece, so a phenomenon- or target-friendly piece may already belong to
+        another member.  This bounded same-family swap pass compares the global
+        lexicographic objective: requested phenomenon activation first, then
+        secondary option targets, without breaking a more important goal.
+        """
+        if len(self.keys) < 2 or (
+            not any(self.targets.values()) and not any(self.phenomenon_goal.values())
+        ):
+            return allocations
+
+        current = {key: list(allocations.get(key, [])) for key in self.keys}
+        pheno_status, target_status = self._status_summaries(current)
+        current_metric = self._allocation_metric(current, pheno_status, target_status)
+
+        for _pass in range(3):
+            _raise_if_cancelled(self.should_cancel)
+            best_metric = current_metric
+            best_trial: dict[str, list[dict[str, Any]]] | None = None
+
+            for left_index, left_key in enumerate(self.keys):
+                left_pieces = current.get(left_key, [])
+                for right_key in self.keys[left_index + 1:]:
+                    right_pieces = current.get(right_key, [])
+                    for left_piece_index, left_piece in enumerate(left_pieces):
+                        factor = str(left_piece.get("primary_factor") or "")
+                        if not factor:
+                            continue
+                        for right_piece_index, right_piece in enumerate(right_pieces):
+                            if str(right_piece.get("primary_factor") or "") != factor:
+                                continue
+
+                            left_replacement = self._scored_resource(
+                                left_key,
+                                right_piece,
+                                int(left_piece.get("factor_slot") or 1),
+                            )
+                            right_replacement = self._scored_resource(
+                                right_key,
+                                left_piece,
+                                int(right_piece.get("factor_slot") or 1),
+                            )
+                            if left_replacement is None or right_replacement is None:
+                                continue
+
+                            trial = {key: list(value) for key, value in current.items()}
+                            trial[left_key][left_piece_index] = left_replacement
+                            trial[right_key][right_piece_index] = right_replacement
+                            trial_pheno, trial_targets = self._status_summaries(trial)
+                            trial_metric = self._allocation_metric(
+                                trial,
+                                trial_pheno,
+                                trial_targets,
+                            )
+                            if trial_metric > best_metric:
+                                best_metric = trial_metric
+                                best_trial = trial
+
+            if best_trial is None:
+                break
+            current = best_trial
+            current_metric = best_metric
+
+        return current
 
     def _build_result(
         self, allocations: dict[str, list[dict[str, Any]]]
@@ -994,21 +1247,43 @@ class EquipmentOptimizer:
                 valid_keys.append(key)
 
         member_by_pos = {int(member["position"]): member for member in members}
+        requested_by_position = remolding_targets_by_position or {}
         priority_by_key: dict[str, set[str]] = {}
         targets_by_key: dict[str, dict[str, Any]] = {}
         for pos, key in keys_by_pos.items():
             selected = set((remolding_priority_by_position or {}).get(pos, set()))
             if selected:
                 priority_by_key[key] = selected
-            explicit_targets = (remolding_targets_by_position or {}).get(pos)
-            if explicit_targets is None:
-                explicit_targets = member_by_pos.get(pos, {}).get("remolding_targets", {})
-            if not explicit_targets:
+
+            # The member detail UI displays the character's saved/default target
+            # profile whenever this formation member has no per-member override.
+            # The optimizer must resolve targets with the exact same fallback.
+            # Previously imported game formations stored `{}` here, so the detail
+            # screen showed Klukai's goals while automatic allocation silently ran
+            # with *no targets at all* and naturally kept taking 공격 강화 pieces.
+            #
+            # A caller can still deliberately disable targets for one calculation
+            # by explicitly supplying that position with an empty mapping.  Absence
+            # of the position means "use member override, otherwise saved/default".
+            if pos in requested_by_position:
+                effective_targets = dict(requested_by_position.get(pos) or {})
+            else:
+                member_targets = dict(member_by_pos.get(pos, {}).get("remolding_targets") or {})
+                effective_targets = (
+                    member_targets
+                    if member_targets
+                    else self.recommendation.get_target_profile(key)
+                )
+
+            if not effective_targets:
                 continue
             normalized_targets: dict[str, Any] = {}
-            for option_key, requested in explicit_targets.items():
+            for option_key, requested in effective_targets.items():
                 option = self.recommendation.options.get(str(option_key))
                 if not option:
+                    continue
+                scored = self.recommendation.score_option(key, str(option_key))
+                if not scored.get("eligible"):
                     continue
                 spec = self.recommendation.normalize_target_spec(
                     requested,

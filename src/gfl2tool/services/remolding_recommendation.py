@@ -1203,6 +1203,7 @@ class RemoldingRecommendationService:
             priority = int(spec["priority"])
             current = levels.get(str(option_key), {})
             display = int(current.get("display_level") or 0)
+            raw_level = int(current.get("raw_level") or 0)
             rows.append({
                 "option_key": str(option_key),
                 "name": option.get("nameKR") or str(option_key),
@@ -1210,9 +1211,12 @@ class RemoldingRecommendationService:
                 "target_level": target,
                 "priority": priority,
                 "display_level": display,
-                "raw_level": int(current.get("raw_level") or 0),
+                "raw_level": raw_level,
+                "useful_level": min(raw_level, target),
+                "remaining_level": max(0, target - raw_level),
+                "over_target": max(0, raw_level - target),
                 "max_level": max_level,
-                "met": display >= target,
+                "met": raw_level >= target,
                 "value": current.get("value"),
             })
         return sorted(rows, key=lambda x: (int(x.get("priority") or 1), str(x.get("name") or ""), str(x.get("option_key") or "")))

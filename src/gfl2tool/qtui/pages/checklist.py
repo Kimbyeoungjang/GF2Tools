@@ -173,7 +173,7 @@ class ChecklistPage(DeferredRefreshPage):
         if QMessageBox.question(
             self,
             "체크리스트 기본값 복원",
-            "일간/주간/월간 항목을 1.0.4 기본 체크리스트로 되돌릴까요? 현재 체크 상태도 초기화됩니다.",
+            "일간/주간/월간 항목을 기본 체크리스트로 되돌릴까요? 현재 체크 상태도 초기화됩니다.",
         ) != QMessageBox.StandardButton.Yes:
             return
         self.store.reset_defaults()

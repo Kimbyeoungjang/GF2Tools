@@ -31,13 +31,14 @@ def test_update_check_exposes_github_release_notes() -> None:
     assert "release_notes" in ui
 
 
-def test_tactic_export_cover_hugs_border_and_uses_bundled_noto_font() -> None:
+def test_tactic_export_cover_hugs_border_and_uses_bundled_pretendard_font() -> None:
     source = (ROOT / "src/gfl2tool/qtui/tactic_widgets.py").read_text(encoding="utf-8")
-    assert "edge_gap = max(1.2, min(cw, ch) * 0.030)" in source
-    assert "end_gap = max(0.8, min(cw, ch) * 0.018)" in source
-    assert "min(cw, ch) * 0.105" in source
-    assert "QFontDatabase.addApplicationFont" in source
-    assert '"NotoSansKR-VF.ttf"' in source
-    assert "QFont.Weight.Bold" in source
-    assert "font.setPixelSize" in source
-    assert "min(cw, ch) * 0.46" in source
+    font_source = (ROOT / "src/gfl2tool/qtui/fonts.py").read_text(encoding="utf-8")
+    font_resource_source = (ROOT / "src/gfl2tool/font_resources.py").read_text(encoding="utf-8")
+    assert "thickness = max(3.0, min(cw, ch) * 0.13)" in source
+    assert "inset = max(0.7, min(cw, ch) * 0.012)" in source
+    assert "from .fonts import export_font" in source
+    assert '"PretendardVariable.ttf"' in font_resource_source
+    assert "bundled_font_path" in font_source
+    assert "QFont.Weight.DemiBold" in source
+    assert "font.setPixelSize" in font_source

@@ -11,6 +11,7 @@ def main(db_path: str | Path = "data/gfl2.db") -> None:
 
         from .qtui import theme
         from .qtui.app_settings import AppSettings
+        from .qtui.fonts import bundled_font_families
         from .settings import recommended_worker_count
         from .repository import SchemaMismatchError
         from .services.data_backup import apply_pending_restore
@@ -22,6 +23,10 @@ def main(db_path: str | Path = "data/gfl2.db") -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("GFL2 Tools")
     app.setOrganizationName("GFL2 Tools")
+    # Register bundled Pretendard before any QWidget starts painting.  Lazy font
+    # database changes from inside paint callbacks can trigger recursive repaints
+    # on Windows (most visible when the first labelled tactic arrow is drawn).
+    bundled_font_families()
 
     settings = AppSettings()
     restore_notice = ""

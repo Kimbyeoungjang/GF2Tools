@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .arrow_labels import normalize_arrow_text
 from .atomic_io import atomic_write_json
 
 TACTIC_SCHEMA = 1
@@ -23,7 +24,6 @@ MAX_TACTIC_UNITS = 32
 
 def _new_id() -> str:
     return uuid4().hex
-
 
 
 def _clean_str_list(value: Any, *, limit: int = 3, item_limit: int = 80) -> list[str]:
@@ -80,7 +80,7 @@ class TacticMarker:
         width = min(width, cols - col)
         height = min(height, rows - row)
         label = str(raw.get("label") or "")[:24]
-        caption = str(raw.get("caption") or "")[:24]
+        caption = normalize_arrow_text(raw.get("caption"))
         to_row: int | None = None
         to_col: int | None = None
         if kind == "arrow":

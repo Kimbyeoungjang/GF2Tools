@@ -6,7 +6,7 @@ GFL2 Tools는 **소녀전선 2: 망명(Girls' Frontline 2)** 플레이에 필요
 
 메인 프로그램은 **게임 프로세스, 게임 메모리, 네트워크 패킷, 게임 설치 파일을 직접 읽거나 수정하지 않습니다.** 사용자 데이터는 수동 입력, OCR, 호환 CSV 번들 또는 GF2Tools 백업을 통해 관리하고, 인형·무기·키·이미지 등 프로그램 기본 데이터는 GF2Tools 전용 데이터 패키지에서 내려받습니다.
 
-**현재 프로그램 버전: 1.0.4**  
+**현재 프로그램 버전: 1.0.5**  
 **라이선스: GNU GPL v3.0 (`GPL-3.0-only`)**
 
 ---
@@ -408,6 +408,7 @@ T3
 
 - 격자 요소 직접 드래그 이동
 - 인형/보스/지형/화살표 위치 수정
+- 이동 화살표에 사용자 문구를 직접 입력해 화살표 중앙에 표시 (별도 순서 번호 없음)
 - 특정 후보만 다시 OCR
 - 원본 이미지에서 사용자가 재인식 영역 직접 지정
 - 사용 인형 순서 위/아래 변경 및 저장된 제대에서 사용 인형 가져오기
@@ -769,7 +770,7 @@ Windows 실행형 Release는 프로그램 실행을 위해 여러 제3자 구성
 - Pillow
 - PyInstaller bootloader
 - Tesseract OCR
-- Noto Sans KR 2.004 (택틱 이미지 내보내기용; Windows 빌드 시 공식 저장소에서 내려받아 실행형 패키지에 포함)
+- Pretendard 1.3.9 Variable 폰트 1개 (`PretendardVariable.ttf`, 택틱 이미지 내보내기용; 소스와 Windows 실행형 패키지에 함께 포함)
 
 빌드 스크립트는 가능한 라이선스/고지 파일을 `THIRD_PARTY_LICENSES/`에 모으고, 배포 관련 설명은 `THIRD_PARTY_NOTICES.md`에 기록합니다.
 
@@ -799,5 +800,5 @@ GFL2 Tools는 다음 원칙을 기준으로 유지됩니다.
 
 ---
 
-**GFL2 Tools 1.0.4**  
+**GFL2 Tools 1.0.5**  
 Local-first planning, remolding, OCR, tactic and data-management tools for Girls' Frontline 2.

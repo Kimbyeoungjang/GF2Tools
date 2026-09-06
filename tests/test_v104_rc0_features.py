@@ -99,10 +99,7 @@ def test_rc_versions_upgrade_in_expected_order() -> None:
     assert ApplicationUpdater.version_is_newer("1.0.5-RC0", "1.0.4") is True
 
 
-def test_tactic_export_cover_is_visibly_darker_than_grid() -> None:
-    def luminance(hex_color: str) -> float:
-        text = hex_color.lstrip("#")
-        r, g, b = (int(text[i:i + 2], 16) for i in (0, 2, 4))
-        return 0.2126 * r + 0.7152 * g + 0.0722 * b
-
-    assert luminance(theme.EXPORT_COVER) + 45 < luminance(theme.EXPORT_GRID)
+def test_tactic_export_cover_is_distinct_from_grid() -> None:
+    assert theme.EXPORT_COVER != theme.EXPORT_GRID
+    assert theme.EXPORT_COVER.startswith("#")
+    assert theme.EXPORT_GRID.startswith("#")

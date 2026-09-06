@@ -425,3 +425,351 @@ def test_explicit_calculation_level_override_selects_requested_phenomenon_stage(
             )["rows"][0]
             assert row["character_level"] == level
             assert row["desired_phenomenon_stage"] == stage
+
+
+def test_five_member_target_rebalance_keeps_lv60_phenomenon_ahead_of_secondary_options(tmp_path):
+    """The real five-member shape must keep Lv.60 phenomenon ahead of option targets."""
+    from gfl2tool.services.remolding_recommendation import RemoldingRecommendationService
+
+    factor_rid = {
+        "sentinel": 985401,
+        "vanguard": 985201,
+        "bulwark": 985101,
+        "support": 985301,
+    }
+    rows = [
+        ("sentinel-0", "sentinel", [("sentinel_1", 1), ("vanguard_2", 3), ("support_1", 3)]),
+        ("sentinel-1", "sentinel", [("sentinel_3", 2), ("sentinel_5", 3), ("bulwark_2", 3)]),
+        ("sentinel-2", "sentinel", [("sentinel_5", 3), ("support_5", 3), ("bulwark_1", 3)]),
+        ("sentinel-3", "sentinel", [("support_5", 3), ("bulwark_1", 2), ("sentinel_1", 3)]),
+        ("sentinel-4", "sentinel", [("sentinel_4", 2), ("vanguard_1", 3), ("vanguard_4", 3)]),
+        ("sentinel-5", "sentinel", [("support_5", 1), ("sentinel_4", 2), ("sentinel_1", 1)]),
+        ("sentinel-6", "sentinel", [("sentinel_1", 1), ("bulwark_1", 2), ("bulwark_1", 3)]),
+        ("sentinel-7", "sentinel", [("sentinel_1", 3), ("vanguard_5", 3), ("support_1", 3)]),
+        ("sentinel-8", "sentinel", [("sentinel_4", 3), ("vanguard_2", 2), ("support_6", 3)]),
+        ("sentinel-9", "sentinel", [("sentinel_1", 3), ("vanguard_3", 3), ("vanguard_5", 3)]),
+        ("sentinel-10", "sentinel", [("sentinel_2", 2), ("support_5", 3), ("support_5", 3)]),
+        ("sentinel-11", "sentinel", [("sentinel_6", 3), ("vanguard_5", 2), ("support_1", 3)]),
+        ("sentinel-12", "sentinel", [("sentinel_6", 2), ("sentinel_6", 3), ("support_5", 3)]),
+        ("sentinel-13", "sentinel", [("sentinel_1", 3), ("bulwark_5", 2), ("support_5", 2)]),
+        ("sentinel-14", "sentinel", [("support_5", 3), ("bulwark_1", 3), ("bulwark_2", 2)]),
+        ("vanguard-0", "vanguard", [("vanguard_5", 2), ("bulwark_1", 2), ("sentinel_1", 3)]),
+        ("vanguard-1", "vanguard", [("vanguard_1", 3), ("vanguard_1", 3), ("support_5", 1)]),
+        ("vanguard-2", "vanguard", [("vanguard_5", 1), ("bulwark_2", 3), ("support_5", 3)]),
+        ("vanguard-3", "vanguard", [("vanguard_5", 3), ("sentinel_2", 3), ("sentinel_3", 3)]),
+        ("bulwark-0", "bulwark", [("bulwark_1", 3), ("sentinel_1", 1), ("sentinel_1", 3)]),
+        ("bulwark-1", "bulwark", [("bulwark_1", 1), ("vanguard_2", 1), ("sentinel_1", 1)]),
+        ("bulwark-2", "bulwark", [("bulwark_1", 3), ("sentinel_1", 1), ("sentinel_1", 2)]),
+        ("bulwark-3", "bulwark", [("bulwark_1", 3), ("sentinel_4", 3), ("bulwark_1", 3)]),
+        ("support-0", "support", [("support_5", 3), ("support_5", 3), ("sentinel_3", 3)]),
+        ("support-1", "support", [("support_1", 2), ("bulwark_5", 3), ("support_1", 1)]),
+        ("support-2", "support", [("support_4", 2), ("vanguard_1", 2), ("support_4", 3)]),
+        ("support-3", "support", [("support_1", 3), ("support_4", 2), ("bulwark_5", 3)]),
+        ("support-4", "support", [("support_5", 3), ("sentinel_1", 3), ("vanguard_1", 3)]),
+        ("support-5", "support", [("support_1", 2), ("support_6", 3), ("bulwark_1", 3)]),
+        ("support-6", "support", [("support_5", 2), ("vanguard_1", 1), ("vanguard_1", 2)]),
+    ]
+
+    pieces = []
+    for uid, factor, slots in rows:
+        pieces.append(
+            Remolding(
+                uid,
+                factor_rid[factor],
+                "",
+                [
+                    RemoldingSlot(
+                        "x",
+                        option,
+                        option_key=option,
+                        factor_type=option.split("_", 1)[0],
+                        level_contribution=level,
+                    )
+                    for option, level in slots
+                ],
+            )
+        )
+
+    with Repository(tmp_path / "formation-overcap.db") as repo:
+        repo.replace_remoldings(pieces)
+        recommendation = RemoldingRecommendationService(repo)
+        result = EquipmentOptimizer(repo).allocate_remoldings(
+            ["mechty", "basti", "lind", "klukai", "phaetusa"],
+            targets_by_character={
+                "klukai": recommendation.default_target_profile("klukai")
+            },
+            character_level_override=60,
+        )
+
+        row = next(item for item in result["rows"] if item["character_key"] == "klukai")
+        status = {item["option_key"]: item for item in row["target_status"]}
+
+        # The requested Lv.60 flower gate is structural.  Secondary targets
+        # may remain incomplete when spending a piece on them would break the
+        # flower thresholds.  Once flower is safe, useful target progress is
+        # still preferred over ordinary planner score.
+        assert row["phenomenon_status"]["flower"]["active"] is True
+        flower_req = row["phenomenon_status"]["flower"]["requirements"]
+        assert all(row["factor_levels"].get(factor, 0) >= need for factor, need in flower_req.items())
+        assert status["sentinel_1"]["met"] is True
+        assert status["support_5"]["met"] is True
+
+
+
+def test_lv60_phenomenon_gate_beats_conflicting_high_weight_secondary_target(tmp_path):
+    """A secondary target may use only the slots left after the Lv.60 gate is safe."""
+
+    def rem(uid: str, rid: int, specs):
+        return Remolding(
+            uid,
+            rid,
+            "",
+            [
+                RemoldingSlot(
+                    "x",
+                    option,
+                    option_key=option,
+                    factor_type=factor,
+                    level_contribution=level,
+                )
+                for option, factor, level in specs
+            ],
+        )
+
+    pieces = [
+        *[
+            rem(
+                f"pheno-s{index}",
+                985401,
+                [("sentinel_5", "sentinel", 3), ("sentinel_6", "sentinel", 3)],
+            )
+            for index in range(3)
+        ],
+        rem("target-a", 985401, [("support_5", "support", 3)]),
+        rem("target-b", 985401, [("support_5", "support", 3)]),
+        rem("neutral", 985401, [("support_4", "support", 3)]),
+        rem(
+            "vanguard-gate",
+            985201,
+            [("vanguard_1", "vanguard", 3), ("vanguard_4", "vanguard", 3)],
+        ),
+        rem(
+            "bulwark-gate",
+            985101,
+            [("bulwark_1", "bulwark", 3), ("bulwark_2", "bulwark", 2)],
+        ),
+    ]
+
+    with Repository(tmp_path / "phenomenon-before-target.db") as repo:
+        repo.replace_remoldings(pieces)
+        row = EquipmentOptimizer(repo).allocate_remoldings(
+            ["klukai"],
+            targets_by_character={
+                "klukai": {
+                    "support_5": {"level": 5, "weight": 10_000, "priority": 1}
+                }
+            },
+            character_level_override=60,
+        )["rows"][0]
+
+        selected = {piece["uid"] for piece in row["pieces"]}
+        target = row["target_status"][0]
+        assert row["phenomenon_status"]["flower"]["active"] is True
+        assert {"pheno-s0", "pheno-s1", "pheno-s2"} <= selected
+        assert len(selected & {"target-a", "target-b"}) == 1
+        assert target["raw_level"] == 3
+        assert target["met"] is False
+
+def test_explicit_klukai_targets_stop_attack_overcap_even_when_attack_maximizes_phenomenon(tmp_path):
+    """Targeted formation allocation must stop rewarding 공격 강화 after Lv.6.
+
+    This reproduces the real failure mode more directly than the earlier swap
+    regression: attack-heavy Sentinel pieces carry much more phenomenon score,
+    so a static per-piece objective used to equip four of them.  Once the two
+    +3 attack pieces satisfy Lv.6, later Sentinel slots must spend their value on
+    the remaining explicit targets instead.
+    """
+    from gfl2tool.services.remolding_recommendation import RemoldingRecommendationService
+
+    def rem(uid: str, rid: int, specs):
+        return Remolding(
+            uid,
+            rid,
+            "",
+            [
+                RemoldingSlot(
+                    "x",
+                    option,
+                    option_key=option,
+                    factor_type=factor,
+                    level_contribution=level,
+                )
+                for option, factor, level in specs
+            ],
+        )
+
+    pieces = []
+    # These pieces are deliberately excellent for Sentinel phenomenon progress,
+    # but only the first two are useful to the explicit 공격 강화 Lv.6 target.
+    for index in range(4):
+        pieces.append(
+            rem(
+                f"attack-{index}",
+                985401,
+                [
+                    ("sentinel_1", "sentinel", 3),
+                    ("sentinel_5", "sentinel", 3),
+                    ("sentinel_6", "sentinel", 3),
+                ],
+            )
+        )
+    pieces.extend(
+        [
+            rem("range-break", 985401, [("sentinel_2", "sentinel", 3)]),
+            rem("range-spec", 985401, [("sentinel_4", "sentinel", 3)]),
+            rem(
+                "vanguard-target",
+                985201,
+                [
+                    ("vanguard_1", "vanguard", 3),
+                    ("vanguard_4", "vanguard", 3),
+                    ("support_5", "support", 3),
+                ],
+            ),
+            rem(
+                "bulwark-target",
+                985101,
+                [
+                    ("bulwark_1", "bulwark", 3),
+                    ("support_5", "support", 2),
+                ],
+            ),
+        ]
+    )
+
+    with Repository(tmp_path / "klukai-residual-targets.db") as repo:
+        repo.replace_remoldings(pieces)
+        recommendation = RemoldingRecommendationService(repo)
+        result = EquipmentOptimizer(repo).allocate_remoldings(
+            ["klukai"],
+            targets_by_character={"klukai": recommendation.default_target_profile("klukai")},
+            character_level_override=60,
+        )
+        row = result["rows"][0]
+        status = {item["option_key"]: item for item in row["target_status"]}
+        selected = {piece["uid"] for piece in row["pieces"]}
+
+        assert status["sentinel_1"]["raw_level"] == 6
+        assert status["sentinel_1"]["over_target"] == 0
+        assert status["sentinel_2"]["met"] is True
+        assert status["sentinel_4"]["met"] is True
+        assert {"range-break", "range-spec"} <= selected
+        assert len(selected & {"attack-0", "attack-1", "attack-2", "attack-3"}) == 2
+
+
+def test_imported_formation_uses_saved_or_default_targets_when_member_override_is_empty(tmp_path):
+    """Game-formation import and detail UI must resolve the same target profile.
+
+    Imported members intentionally store an empty per-member target mapping.  The
+    detail screen falls back to the character's saved/default profile, so the
+    optimizer must do the same instead of silently optimizing with no targets.
+    """
+    from gfl2tool.models import Doll, FormationMember, GameFormation
+    from gfl2tool.services.formations import FormationService
+
+    def rem(uid: str, rid: int, specs):
+        return Remolding(
+            uid,
+            rid,
+            "",
+            [
+                RemoldingSlot(
+                    "x",
+                    option,
+                    option_key=option,
+                    factor_type=factor,
+                    level_contribution=level,
+                )
+                for option, factor, level in specs
+            ],
+        )
+
+    pieces = [
+        *[
+            rem(
+                f"attack-{index}",
+                985401,
+                [
+                    ("sentinel_1", "sentinel", 3),
+                    ("sentinel_5", "sentinel", 3),
+                    ("sentinel_6", "sentinel", 3),
+                ],
+            )
+            for index in range(4)
+        ],
+        rem("range-break", 985401, [("sentinel_2", "sentinel", 3)]),
+        rem("range-spec", 985401, [("sentinel_4", "sentinel", 3)]),
+        rem(
+            "vanguard-target",
+            985201,
+            [
+                ("vanguard_1", "vanguard", 3),
+                ("vanguard_4", "vanguard", 3),
+                ("support_5", "support", 3),
+            ],
+        ),
+        rem(
+            "bulwark-target",
+            985101,
+            [
+                ("bulwark_1", "bulwark", 3),
+                ("support_5", "support", 2),
+            ],
+        ),
+    ]
+
+    with Repository(tmp_path / "imported-formation-targets.db") as repo:
+        repo.replace_dolls([Doll(1052, "클루카이", 60, 1)])
+        repo.replace_remoldings(pieces)
+        repo.replace_game_formations(
+            [GameFormation("게임 제대", [FormationMember(1052, "클루카이")])]
+        )
+        formations = FormationService(repo)
+        game_id = formations.list_game_formations()[0]["id"]
+        plan_id = formations.import_game_formation(game_id)
+        assert formations.get(plan_id)["members"][0]["remolding_targets"] == {}
+
+        result = EquipmentOptimizer(repo).optimize_formation(plan_id, {"remolding"})
+        member = result["members"][1]
+        selected = set(member["remolding_uids"])
+        status = {row["option_key"]: row for row in member["remolding_target_status"]}
+
+        assert status["sentinel_1"]["raw_level"] == 6
+        assert status["sentinel_1"]["over_target"] == 0
+        assert status["sentinel_2"]["met"] is True
+        assert status["sentinel_4"]["met"] is True
+        assert status["vanguard_1"]["met"] is True
+        assert status["vanguard_4"]["met"] is True
+        assert status["support_5"]["met"] is True
+        assert {"range-break", "range-spec"} <= selected
+        assert len(selected & {"attack-0", "attack-1", "attack-2", "attack-3"}) == 2
+
+
+def test_explicit_empty_formation_target_override_can_disable_profile_for_one_calculation(tmp_path):
+    """An explicit per-call empty mapping remains an opt-out, not a fallback."""
+    from gfl2tool.models import Doll
+    from gfl2tool.services.formations import FormationService
+
+    with Repository(tmp_path / "explicit-empty-target-override.db") as repo:
+        repo.replace_dolls([Doll(1052, "클루카이", 60, 1)])
+        formations = FormationService(repo)
+        plan_id = formations.create("테스트")
+        formations.set_member(plan_id, 1, 1052)
+
+        optimizer = EquipmentOptimizer(repo)
+        _keys_by_pos, _valid_keys, _priority, targets = optimizer._formation_remolding_inputs(
+            formations.get(plan_id)["members"],
+            None,
+            {1: {}},
+        )
+        assert "klukai" not in targets

@@ -59,6 +59,18 @@ REQUIRED_RELEASE_DOCS = (
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
 )
+BUNDLED_FONT_FILES = ("PretendardVariable.ttf",)
+
+
+def _bundled_font_files() -> list[str]:
+    font_dir = ROOT / "src/gfl2tool/resources/fonts"
+    if not font_dir.is_dir():
+        return []
+    return sorted(
+        path.name
+        for path in font_dir.iterdir()
+        if path.is_file() and path.suffix.casefold() in {".ttf", ".otf", ".ttc"}
+    )
 
 
 def sha256(path: Path) -> str:
@@ -158,6 +170,15 @@ def audit(expected_version: str) -> dict[str, object]:
     versions = version_state()
     if set(versions.values()) != {expected_version}:
         failures.append(f"version mismatch: {versions!r}, expected={expected_version}")
+
+    bundled_fonts = _bundled_font_files()
+    if bundled_fonts != list(BUNDLED_FONT_FILES):
+        failures.append(f"unexpected bundled font resources: {bundled_fonts}")
+    if not (ROOT / "licenses/Pretendard-OFL-1.1.txt").is_file():
+        failures.append("Pretendard OFL license missing")
+    stale_noto_license = ROOT / "licenses/NotoSansKR-OFL-1.1.txt"
+    if stale_noto_license.exists():
+        failures.append("unused Noto Sans KR license remains")
 
     version_literal_duplicates: list[str] = []
     for rel in ACTIVE_TEXT_FILES + ("build_release.bat", "tools/package_release.py"):

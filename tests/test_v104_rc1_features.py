@@ -76,9 +76,9 @@ def test_tactic_export_rc1_palette_and_layout_contract() -> None:
     assert theme.EXPORT_SCALE == 3.0
     assert theme.EXPORT_COVER != theme.EXPORT_GRID
     assert "margin=3" in source
-    assert "min(cw, ch) * 0.105" in source
-    assert "min(cw, ch) * 0.030" in source
-    assert "min(cw, ch) * 0.018" in source
+    assert "QPen(QColor(_visual(\"grid\", theme.EXPORT_GRID)), 1.35)" in source
+    assert "min(cw, ch) * 0.13" in source
+    assert "min(cw, ch) * 0.012" in source
     assert 'return "제대 배치"' in source
     assert 'f"{rows_n}×{cols_n}"' not in source
 
@@ -98,21 +98,40 @@ def test_overlay_rc1_lock_counter_and_restart_contract() -> None:
     assert "self.overlay_button.setEnabled(False)" not in page
 
 
-def test_numbered_arrow_rc1_contract_and_marker_roundtrip() -> None:
+def test_arrow_text_v105_replaces_numbered_order_and_keeps_legacy_roundtrip() -> None:
     page = (ROOT / "src/gfl2tool/qtui/pages/tactics.py").read_text(encoding="utf-8")
     widgets = (ROOT / "src/gfl2tool/qtui/tactic_widgets.py").read_text(encoding="utf-8")
-    assert 'QLabel("화살표 순서")' in page
-    assert 'self.arrow_order_combo.addItem(f"{order}번째", str(order))' in page
-    assert "self.grid.arrow_label = value" in page
+    assert 'QLabel("화살표 순서")' not in page
+    assert "arrow_order_combo" not in page
+    assert 'QLabel("화살표 문구")' in page
     assert "painter.drawPolygon(poly)" in widgets
-    assert "def _arrow_marker_label" in widgets
-    assert "label=_arrow_marker_label(marker, arrow_ordinal)" in widgets
-    assert "label=(self.arrow_label if self.arrow_label" in widgets
+    assert "def _arrow_marker_text" in widgets
+    assert "text=_arrow_marker_text(marker)" in widgets
+    assert 'label=""' in widgets
+    assert "caption=(str(self.arrow_caption" in widgets
+    arrow_body = widgets.split("def _draw_arrow(", 1)[1].split("def _arrow_marker_text", 1)[0]
+    assert "export_font(" not in arrow_body
+    assert "_draw_arrow_label(" in arrow_body
+    label_body = widgets.split("def _draw_arrow_label(", 1)[1].split("def _draw_arrow(", 1)[0]
+    assert "render_arrow_label_rgba(" in label_body
+    assert "QFont(painter.font())" not in arrow_body
+    assert "painter.fontMetrics(" not in arrow_body
+    assert "painter.drawText(" not in arrow_body
+    assert "painter.save()" in arrow_body and "painter.restore()" in arrow_body
 
     marker = TacticMarker.from_dict(
-        {"kind": "arrow", "row": 1, "col": 2, "to_row": 3, "to_col": 4, "label": "5"},
+        {
+            "kind": "arrow",
+            "row": 1,
+            "col": 2,
+            "to_row": 3,
+            "to_col": 4,
+            "label": "5",
+            "caption": "후퇴",
+        },
         rows=8,
         cols=8,
     )
     assert marker is not None
     assert marker.label == "5"
+    assert marker.caption == "후퇴"
