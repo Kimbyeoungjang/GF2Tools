@@ -4,12 +4,14 @@ from PySide6.QtCore import QSettings
 
 from ..settings import (
     DEFAULT_HOTKEYS,
+    DEFAULT_OVERLAY_MIN_FONT_PT,
     DEFAULT_OVERLAY_APPEARANCE,
     DEFAULT_TACTIC_VISUALS,
     DEFAULT_THEME,
     OverlayAppearance,
     OverlayHotkeys,
     TacticVisualSettings,
+    normalize_overlay_min_font_pt,
     validate_overlay_hotkeys,
 )
 
@@ -40,6 +42,8 @@ class AppSettings:
     _KEY_OVERLAY_BACKGROUND = "overlay/background"
     _KEY_OVERLAY_TEXT = "overlay/text"
     _KEY_OVERLAY_ACCENT = "overlay/accent"
+    _KEY_OVERLAY_MIN_FONT_PT = "overlay/minimum_font_pt"
+    _KEY_FORMATION_CYCLE_MIN_FONT_PT = "formation_cycle_overlay/minimum_font_pt"
     _TACTIC_COLOR_KEYS = {
         "background": "tactic/background",
         "grid": "tactic/grid",
@@ -138,6 +142,9 @@ class AppSettings:
                 background=str(self._settings.value(self._KEY_OVERLAY_BACKGROUND, "") or ""),
                 text=str(self._settings.value(self._KEY_OVERLAY_TEXT, "") or ""),
                 accent=str(self._settings.value(self._KEY_OVERLAY_ACCENT, "") or ""),
+                minimum_font_pt=normalize_overlay_min_font_pt(
+                    self._settings.value(self._KEY_OVERLAY_MIN_FONT_PT, defaults.minimum_font_pt)
+                ),
             )
             return value.normalized()
         except (TypeError, ValueError):
@@ -150,6 +157,17 @@ class AppSettings:
         self._settings.setValue(self._KEY_OVERLAY_BACKGROUND, value.background)
         self._settings.setValue(self._KEY_OVERLAY_TEXT, value.text)
         self._settings.setValue(self._KEY_OVERLAY_ACCENT, value.accent)
+        self._settings.setValue(self._KEY_OVERLAY_MIN_FONT_PT, value.minimum_font_pt)
+
+    def formation_cycle_minimum_font_pt(self) -> int:
+        return normalize_overlay_min_font_pt(
+            self._settings.value(self._KEY_FORMATION_CYCLE_MIN_FONT_PT, DEFAULT_OVERLAY_MIN_FONT_PT)
+        )
+
+    def set_formation_cycle_minimum_font_pt(self, point_size: int) -> None:
+        self._settings.setValue(
+            self._KEY_FORMATION_CYCLE_MIN_FONT_PT, normalize_overlay_min_font_pt(point_size)
+        )
 
     def tactic_visuals(self) -> TacticVisualSettings:
         payload = {
@@ -174,6 +192,7 @@ class AppSettings:
         self.set_automatic_backup_interval_days(14)
         self.set_overlay_hotkeys(self.DEFAULT_HOTKEYS)
         self.set_overlay_appearance(self.DEFAULT_OVERLAY_APPEARANCE)
+        self.set_formation_cycle_minimum_font_pt(DEFAULT_OVERLAY_MIN_FONT_PT)
         self.set_tactic_visuals(self.DEFAULT_TACTIC_VISUALS)
         self.sync()
 
@@ -187,6 +206,7 @@ class AppSettings:
             "automatic_backup_interval_days": self.automatic_backup_interval_days(),
             "overlay_hotkeys": self.overlay_hotkeys().as_dict(),
             "overlay_appearance": self.overlay_appearance().as_dict(),
+            "formation_cycle_minimum_font_pt": self.formation_cycle_minimum_font_pt(),
             "tactic_visuals": self.tactic_visuals().as_dict(),
         }
 
@@ -233,10 +253,17 @@ class AppSettings:
                         background=str(appearance_payload.get("background") or ""),
                         text=str(appearance_payload.get("text") or ""),
                         accent=str(appearance_payload.get("accent") or ""),
+                        minimum_font_pt=normalize_overlay_min_font_pt(
+                            appearance_payload.get("minimum_font_pt", defaults.minimum_font_pt)
+                        ),
                     )
                 )
             except (TypeError, ValueError):
                 self.set_overlay_appearance(defaults)
+        if "formation_cycle_minimum_font_pt" in payload:
+            self.set_formation_cycle_minimum_font_pt(
+                normalize_overlay_min_font_pt(payload.get("formation_cycle_minimum_font_pt"))
+            )
         visual_payload = payload.get("tactic_visuals")
         if isinstance(visual_payload, dict):
             try:

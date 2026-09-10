@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from ..atomic_io import atomic_write_json
 
@@ -99,11 +99,51 @@ class FormationMemberPreferenceStore:
                 plans.pop(plan_key, None)
         return self.save(payload)
 
+    def clear_plan(self, plan_id: int) -> Path:
+        payload = self.load()
+        plans = payload.get("plans") or {}
+        plans.pop(str(int(plan_id)), None)
+        return self.save(payload)
+
     def skill_actions(self, plan_id: int, position: int, doll_id: int) -> list[str]:
         return _clean_actions(self.member(plan_id, position, doll_id).get("skill_cycle"))
 
     def set_skill_actions(self, plan_id: int, position: int, doll_id: int, actions: list[str]) -> Path:
         return self.update_member(plan_id, position, doll_id, skill_cycle=actions)
+
+    def set_plan_skill_actions(self, plan_id: int, rows: Iterable[dict[str, Any]]) -> Path:
+        """Apply multiple formation-local cycles with one atomic JSON write."""
+        payload = self.load()
+        plans = payload.setdefault("plans", {})
+        plan_key = str(int(plan_id))
+        plan = dict(plans.get(plan_key) or {})
+        for raw in rows:
+            try:
+                position = int(raw.get("position") or 0)
+                doll_id = int(raw.get("doll_id") or 0)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if position <= 0 or doll_id <= 0:
+                continue
+            pos_key = str(position)
+            current = dict(plan.get(pos_key) or {})
+            if int(current.get("doll_id") or 0) != doll_id:
+                current = {"doll_id": doll_id}
+            actions = _clean_actions(raw.get("actions"))
+            if actions:
+                current["skill_cycle"] = actions
+            else:
+                current.pop("skill_cycle", None)
+            current["doll_id"] = doll_id
+            if set(current) == {"doll_id"}:
+                plan.pop(pos_key, None)
+            else:
+                plan[pos_key] = current
+        if plan:
+            plans[plan_key] = plan
+        else:
+            plans.pop(plan_key, None)
+        return self.save(payload)
 
 
 class FormationSkillCycleAdapter:

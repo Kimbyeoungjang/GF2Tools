@@ -10,6 +10,7 @@ from PySide6.QtCore import (
     QEvent,
     QModelIndex,
     QObject,
+    QPoint,
     QRect,
     QSize,
     QSortFilterProxyModel,
@@ -400,11 +401,13 @@ class DollCardDelegate(QStyledItemDelegate):
         *,
         card_size: QSize | None = None,
         show_favorite: bool = True,
+        show_rank: bool = False,
         text_scale: float = 1.0,
     ):
         super().__init__(parent)
         self.card_size = card_size or QSize(128, 138)
         self.show_favorite = bool(show_favorite)
+        self.show_rank = bool(show_rank)
         self.text_scale = max(0.85, min(1.3, float(text_scale)))
 
     def sizeHint(self, option, index):  # noqa: N802
@@ -421,13 +424,16 @@ class DollCardDelegate(QStyledItemDelegate):
         painter.drawRoundedRect(rect, 7, 7)
 
         strip_y = rect.bottom() - 4
+        rank_height = max(18, int(round(20 * self.text_scale))) if self.show_rank else 0
+        rank_gap = max(3, int(round(4 * self.text_scale))) if self.show_rank else 0
+        rank_y = strip_y - rank_height - max(4, int(round(5 * self.text_scale)))
         sub_height = max(18, int(round(19 * self.text_scale)))
-        strip_gap = max(7, int(round(10 * self.text_scale)))
-        sub_y = strip_y - sub_height - strip_gap
+        sub_gap = max(3, int(round(4 * self.text_scale)))
+        sub_y = (rank_y - rank_gap if self.show_rank else strip_y - max(7, int(round(10 * self.text_scale)))) - sub_height
         name_height = max(22, int(round(23 * self.text_scale)))
         name_gap = max(3, int(round(5 * self.text_scale)))
         name_y = sub_y - name_height - name_gap
-        image_height = max(64, name_y - rect.top() - 12)
+        image_height = max(58, name_y - rect.top() - 12)
         image_rect = QRect(rect.left() + 9, rect.top() + 6, rect.width() - 18, image_height)
         model = index.model()
         source_model = model.sourceModel() if hasattr(model, "sourceModel") else model
@@ -477,6 +483,31 @@ class DollCardDelegate(QStyledItemDelegate):
             Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
             sub,
         )
+
+        if self.show_rank:
+            try:
+                rank = max(0, min(6, int(entry.get("rank") if entry.get("rank") is not None else (entry.get("row") or {}).get("rank", 0))))
+            except (TypeError, ValueError):
+                rank = 0
+            # Breakthrough is shown as a six-segment progress rail instead of
+            # text. Filled segments are immediately scannable across many cards.
+            rail_width = max(72, rect.width() - 26)
+            rail_height = max(8, int(round(9 * self.text_scale)))
+            rail = QRect(0, rank_y + max(0, (rank_height - rail_height) // 2), rail_width, rail_height)
+            rail.moveCenter(QPoint(rect.center().x(), rail.center().y()))
+            gap = max(2, int(round(2 * self.text_scale)))
+            segment_width = max(3, (rail.width() - gap * 5) // 6)
+            accent = QColor(theme.ELEMENT_COLORS.get(str(entry.get("element_type") or ""), theme.ACCENT))
+            empty_fill = QColor(theme.PANEL)
+            empty_border = QColor(theme.BORDER)
+            for segment in range(6):
+                x = rail.left() + segment * (segment_width + gap)
+                width = segment_width if segment < 5 else max(3, rail.right() - x + 1)
+                segment_rect = QRect(x, rail.top(), width, rail.height())
+                filled = segment < rank
+                painter.setPen(QPen(accent if filled else empty_border, 1))
+                painter.setBrush(accent if filled else empty_fill)
+                painter.drawRoundedRect(segment_rect, 2, 2)
 
         if self.show_favorite:
             painter.setPen(QColor(theme.ACCENT if entry.get("favorite") else theme.MUTED))

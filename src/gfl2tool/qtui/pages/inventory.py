@@ -195,9 +195,10 @@ class InventoryPage(DeferredRefreshPage):
             self.doll_model,
             element_names,
             self,
-            card_size=QSize(130, 140),
-            grid_size=QSize(134, 144),
+            card_size=QSize(130, 160),
+            grid_size=QSize(134, 164),
             show_favorite=False,
+            show_rank=True,
         )
         layout.addWidget(self.doll_groups, 1)
         self.stack.addWidget(page)
@@ -718,6 +719,7 @@ class InventoryPage(DeferredRefreshPage):
             entry = dict(raw)
             portrait = entry.get("portrait_path")
             entry["portrait_path"] = str(portrait) if portrait else ""
+            entry["rank"] = max(0, min(6, int((entry.get("row") or {}).get("rank") or 0)))
             entry["sort_key"] = (0, str(entry.get("name") or "").casefold(), int(entry.get("doll_id") or 0))
             entries.append(entry)
         return entries

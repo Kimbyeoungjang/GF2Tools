@@ -113,12 +113,14 @@ class ElementGroupedDollView(QWidget):
         grid_size: QSize | None = None,
         multi_select: bool = False,
         show_favorite: bool = True,
+        show_rank: bool = False,
         text_scale: float = 1.0,
     ):
         super().__init__(parent)
         self.model = model
         self.multi_select = bool(multi_select)
         self.show_favorite = bool(show_favorite)
+        self.show_rank = bool(show_rank)
         self.text_scale = max(0.85, min(1.3, float(text_scale)))
         self.element_names = dict(element_names or {})
         self._visible_element = ""
@@ -192,6 +194,7 @@ class ElementGroupedDollView(QWidget):
             view,
             card_size=card_size,
             show_favorite=self.show_favorite,
+            show_rank=self.show_rank,
             text_scale=self.text_scale,
         )
         view.setItemDelegate(delegate)

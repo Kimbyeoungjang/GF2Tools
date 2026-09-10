@@ -111,6 +111,24 @@ def test_release_audit_enforces_shared_qt_hot_path_helpers():
     assert "direct portrait path resolution outside data.py" in source
 
 
+def test_overlay_native_integration_is_centralized_in_shared_runtime():
+    runtime = ROOT / "src/gfl2tool/qtui/overlay_runtime.py"
+    assert runtime.is_file()
+    runtime_source = runtime.read_text(encoding="utf-8")
+    formation = (ROOT / "src/gfl2tool/qtui/formation_skill_overlay.py").read_text(encoding="utf-8")
+    tactic = (ROOT / "src/gfl2tool/qtui/tactic_overlay.py").read_text(encoding="utf-8")
+    packager = (ROOT / "tools/package_release.py").read_text(encoding="utf-8")
+
+    assert "import ctypes" in runtime_source
+    assert "@lru_cache(maxsize=1)" in runtime_source
+    assert "def set_click_through(" in runtime_source
+    assert "def hotkey_active(" in runtime_source
+    assert "import ctypes" not in formation
+    assert "import ctypes" not in tactic
+    assert "APPROVED_CTYPES_MODULES" in packager
+    assert '"src/gfl2tool/qtui/overlay_runtime.py"' in packager
+
+
 def test_all_registered_characters_have_exactly_six_slots(tmp_path):
     from gfl2tool import reference
     from gfl2tool.services.remolding_recommendation import RemoldingRecommendationService

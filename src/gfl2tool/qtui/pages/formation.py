@@ -4,6 +4,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
+    QApplication,
     QDialogButtonBox,
     QFrame,
     QHBoxLayout,
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -26,6 +28,14 @@ from ...services.formations import FormationService
 from ...services.dolls import DollCharacterResolver
 from ...services.doll_skill_cycles import DollSkillCycleStore
 from ...services.formation_preferences import FormationMemberPreferenceStore, FormationSkillCycleAdapter
+from ...services.formation_cycle_overlay import FormationCycleOverlayStateStore
+from ...services.formation_share import (
+    decode_formation_share,
+    decode_skill_cycle_share,
+    encode_formation_share,
+    encode_skill_cycle_share,
+    share_code_kind,
+)
 from ...services.remolding_allocation_priority import RemoldingAllocationPriorityStore
 from ...services.remote_assets import site_asset_cache_path
 from ...services.remolding_recommendation import RemoldingRecommendationService
@@ -34,9 +44,12 @@ from ..dialogs.doll_picker import DollPickerDialog
 from ..dialogs.doll_image_picker import DollImagePickerDialog
 from ..dialogs.doll_skill_cycles import DollSkillCycleDialog
 from ..dialogs.formation import GameFormationImportDialog
+from ..dialogs.formation_skill_cycle_order import FormationSkillCycleOrderDialog
+from ..dialogs.share_code import prompt_share_code
 from ..dialogs.formation_optimize import FormationOptimizeDialog, _member_remolding_result
 from ..dialogs.remolding_profiles import TargetProfileDialog
 from ..formation_widgets import MemberArtwork, MemberCard, RemoldingPieceSummaryWidget
+from ..formation_skill_overlay import FormationSkillCycleOverlayWindow
 from ..images import PortraitLoader
 from ..widgets import ResultDialog, page_layout, show_error
 from .base import DeferredRefreshPage
@@ -57,7 +70,9 @@ class FormationPage(DeferredRefreshPage):
         self.svc = FormationService(repo)
         self.member_preferences = FormationMemberPreferenceStore(repo.path.parent)
         self.allocation_priorities = RemoldingAllocationPriorityStore(repo.path.parent)
+        self.cycle_overlay_states = FormationCycleOverlayStateStore(repo.path.parent)
         self.global_skill_cycles = DollSkillCycleStore(repo.path.parent)
+        self._skill_cycle_overlay: FormationSkillCycleOverlayWindow | None = None
         self.plan_id: int | None = None
         self._refresh_token = None
         self._applied_calculation_level = 60
@@ -76,6 +91,21 @@ class FormationPage(DeferredRefreshPage):
         self.delete.setObjectName("DangerButton")
         self.optimize = QPushButton("리몰딩 자동배치")
         self.optimize.setObjectName("AccentButton")
+        self.skill_cycle_order = QPushButton("스킬사이클 순서")
+        self.skill_cycle_order.setToolTip("스킬사이클 오버레이에서 위에서부터 표시할 인형 순서를 지정합니다.")
+        self.skill_cycle_overlay = QPushButton("스킬사이클 오버레이")
+        self.skill_cycle_overlay.setToolTip("지정한 사용 순서대로 현재 제대의 T1~T7 스킬 사이클을 컴팩트하게 띄웁니다.")
+        self.share_code = QPushButton("공유 코드")
+        self.share_code.setToolTip("스킬 사이클 또는 제대 편성을 공유 코드로 복사하거나, 받은 코드를 불러옵니다.")
+        share_menu = QMenu(self.share_code)
+        self.share_cycle_action = share_menu.addAction("스킬 사이클 코드 복사")
+        self.share_formation_action = share_menu.addAction("제대 코드 복사")
+        share_menu.addSeparator()
+        self.import_share_action = share_menu.addAction("공유 코드 불러오기")
+        self.share_cycle_action.triggered.connect(self._copy_skill_cycle_share_code)
+        self.share_formation_action.triggered.connect(self._copy_formation_share_code)
+        self.import_share_action.triggered.connect(self._import_share_code)
+        self.share_code.setMenu(share_menu)
 
         for button in (
             self.new,
@@ -83,6 +113,9 @@ class FormationPage(DeferredRefreshPage):
             self.import_game,
             self.delete,
             self.optimize,
+            self.skill_cycle_order,
+            self.skill_cycle_overlay,
+            self.share_code,
         ):
             toolbar.addWidget(button)
         toolbar.addSpacing(12)
@@ -163,6 +196,8 @@ class FormationPage(DeferredRefreshPage):
         self.import_game.clicked.connect(self._import_game)
         self.delete.clicked.connect(self._delete)
         self.optimize.clicked.connect(self._optimize)
+        self.skill_cycle_order.clicked.connect(self._edit_skill_cycle_order)
+        self.skill_cycle_overlay.clicked.connect(self._show_skill_cycle_overlay)
         self.add_members.clicked.connect(self._add_members)
         self.calculation_level.valueChanged.connect(self._calculation_level_pending)
         self.calculation_level_apply.clicked.connect(self._apply_calculation_level)
@@ -216,6 +251,10 @@ class FormationPage(DeferredRefreshPage):
         if self.plan_id is None:
             self.add_members.setEnabled(False)
             self.optimize.setEnabled(False)
+            self.skill_cycle_order.setEnabled(False)
+            self.skill_cycle_overlay.setEnabled(False)
+            self.share_cycle_action.setEnabled(False)
+            self.share_formation_action.setEnabled(False)
             return
         if plan is None:
             try:
@@ -225,6 +264,10 @@ class FormationPage(DeferredRefreshPage):
         count = len((plan or {}).get("members", []))
         self.add_members.setEnabled(count < self.svc.MAX_MEMBERS)
         self.optimize.setEnabled(count > 0)
+        self.skill_cycle_order.setEnabled(count > 0)
+        self.skill_cycle_overlay.setEnabled(count > 0)
+        self.share_cycle_action.setEnabled(count > 0)
+        self.share_formation_action.setEnabled(count > 0)
 
     def _global_level_override(self) -> int:
         return max(1, min(60, int(self._applied_calculation_level)))
@@ -712,6 +755,7 @@ class FormationPage(DeferredRefreshPage):
         try:
             self.svc.delete(deleted_plan_id)
             self.allocation_priorities.clear_formation(deleted_plan_id)
+            self.cycle_overlay_states.clear_plan(deleted_plan_id)
         except Exception as exc:
             show_error(self, "제대 삭제 실패", exc)
             return
@@ -782,6 +826,249 @@ class FormationPage(DeferredRefreshPage):
             return
         self._refresh_token = None
         self.request_refresh()
+
+    def _skill_cycle_member_rows(self, plan: dict) -> list[dict]:
+        doll_info = self._doll_info()
+        rows: list[dict] = []
+        for member in sorted(plan.get("members", []), key=lambda row: int(row.get("position") or 0)):
+            position = int(member.get("position") or 0)
+            doll_id = int(member.get("doll_id") or 0)
+            info = doll_info.get(doll_id, {})
+            rows.append({
+                "position": position,
+                "doll_id": doll_id,
+                "name": str(info.get("name") or member.get("doll_name") or doll_id),
+                "element_type": str(info.get("element_type") or ""),
+                "actions": list(self.member_preferences.skill_actions(self.plan_id, position, doll_id)),
+            })
+        return rows
+
+    def _share_order_for_rows(self, rows: list[dict]) -> list[int]:
+        if not self.plan_id:
+            return []
+        available = [int(row.get("doll_id") or 0) for row in rows]
+        return self.cycle_overlay_states.order_for(self.plan_id, available)
+
+    def _copy_skill_cycle_share_code(self) -> None:
+        if not self.plan_id:
+            return
+        try:
+            plan = self.svc.get(self.plan_id)
+            rows = self._skill_cycle_member_rows(plan)
+            code = encode_skill_cycle_share(rows)
+        except Exception as exc:
+            show_error(self, "스킬 사이클 공유", exc)
+            return
+        QApplication.clipboard().setText(code)
+        QMessageBox.information(
+            self,
+            "스킬 사이클 공유",
+            "스킬 사이클 공유 코드를 클립보드에 복사했습니다.\n"
+            "인형 식별 정보와 제대 전용 스킬 사이클만 포함되며, 제대 슬롯·리몰딩·보유 현황은 포함되지 않습니다.",
+        )
+
+    def _copy_formation_share_code(self) -> None:
+        if not self.plan_id:
+            return
+        try:
+            plan = self.svc.get(self.plan_id)
+            rows = self._skill_cycle_member_rows(plan)
+            code = encode_formation_share(
+                str(plan.get("name") or f"제대 {self.plan_id}"),
+                rows,
+                self._share_order_for_rows(rows),
+            )
+        except Exception as exc:
+            show_error(self, "제대 공유", exc)
+            return
+        QApplication.clipboard().setText(code)
+        QMessageBox.information(
+            self,
+            "제대 공유",
+            "제대 공유 코드를 클립보드에 복사했습니다.\n"
+            "편성 인형/슬롯, 제대 전용 스킬 사이클, 스킬 표시 순서만 포함됩니다.\n"
+            "리몰딩 배치·목표, 레벨 설정, 보유 현황은 공유하지 않습니다.",
+        )
+
+    def _import_share_code(self) -> None:
+        code = prompt_share_code(
+            self,
+            title="공유 코드 불러오기",
+            placeholder="받은 GFL2T:// 공유 코드를 붙여넣으세요.",
+        )
+        if not code:
+            return
+        try:
+            kind = share_code_kind(code)
+            if kind == "skill-cycle":
+                self._import_skill_cycle_share(code)
+            elif kind == "formation":
+                self._import_formation_share(code)
+            else:
+                raise ValueError("지원하지 않는 공유 코드 종류입니다.")
+        except Exception as exc:
+            show_error(self, "공유 코드 오류", exc)
+
+    def _import_skill_cycle_share(self, code: str) -> None:
+        if not self.plan_id:
+            raise ValueError("스킬 사이클 코드를 적용할 제대를 먼저 선택하세요.")
+        shared = decode_skill_cycle_share(code)
+        plan = self.svc.get(self.plan_id)
+        current_by_doll = {int(row.get("doll_id") or 0): row for row in plan.get("members", [])}
+        updates: list[dict] = []
+        missing: list[str] = []
+        for member in shared.members:
+            current = current_by_doll.get(member.doll_id)
+            if current is None:
+                missing.append(member.name or str(member.doll_id))
+                continue
+            updates.append({
+                "position": int(current.get("position") or 0),
+                "doll_id": member.doll_id,
+                "actions": list(member.actions),
+            })
+        if not updates:
+            raise ValueError("현재 제대에 공유 코드와 일치하는 인형이 없습니다.")
+        self.member_preferences.set_plan_skill_actions(self.plan_id, updates)
+        self._refresh_token = None
+        self.request_refresh()
+        message = f"현재 제대의 스킬 사이클 {len(updates)}명분을 적용했습니다."
+        if missing:
+            message += "\n현재 제대에 없어 건너뜀: " + ", ".join(missing)
+        QMessageBox.information(self, "스킬 사이클 공유", message)
+
+    def _import_formation_share(self, code: str) -> None:
+        shared = decode_formation_share(code)
+        plan_id = self.svc.create_shared(
+            shared.name,
+            [
+                {"position": member.position, "doll_id": member.doll_id, "name": member.name}
+                for member in shared.members
+            ],
+        )
+        try:
+            self.member_preferences.set_plan_skill_actions(
+                plan_id,
+                [
+                    {
+                        "position": member.position,
+                        "doll_id": member.doll_id,
+                        "actions": list(member.actions),
+                    }
+                    for member in shared.members
+                ],
+            )
+            if shared.order:
+                self.cycle_overlay_states.set_order(plan_id, shared.order)
+        except Exception as exc:
+            # A share import is one user action. Do not leave a half-imported plan
+            # behind if one of the sidecar preference writes fails. Preserve any
+            # rollback error as diagnostic context instead of hiding it.
+            cleanup_errors: list[str] = []
+            for label, cleanup in (
+                ("스킬 사이클 설정", lambda: self.member_preferences.clear_plan(plan_id)),
+                ("오버레이 순서 설정", lambda: self.cycle_overlay_states.clear_plan(plan_id)),
+                ("생성된 제대", lambda: self.svc.delete(plan_id)),
+            ):
+                try:
+                    cleanup()
+                except Exception as cleanup_exc:
+                    cleanup_errors.append(f"{label}: {cleanup_exc}")
+            if cleanup_errors and hasattr(exc, "add_note"):
+                exc.add_note("공유 제대 롤백 중 추가 오류: " + " / ".join(cleanup_errors))
+            raise
+        self.plan_id = plan_id
+        self._refresh_token = None
+        self.request_refresh()
+        imported = self.svc.get(plan_id)
+        QMessageBox.information(
+            self,
+            "제대 공유",
+            f"'{imported.get('name') or shared.name}' 제대를 새로 만들었습니다.\n"
+            f"편성 {len(shared.members)}명과 제대 전용 스킬 사이클을 불러왔습니다.",
+        )
+
+    def _edit_skill_cycle_order(self) -> None:
+        if not self.plan_id:
+            return
+        try:
+            plan = self.svc.get(self.plan_id)
+            rows = self._skill_cycle_member_rows(plan)
+        except Exception as exc:
+            show_error(self, "스킬사이클 순서", exc)
+            return
+        if not rows:
+            return
+        available = [int(row.get("doll_id") or 0) for row in rows]
+        dialog = FormationSkillCycleOrderDialog(
+            rows,
+            self.cycle_overlay_states.order_for(self.plan_id, available),
+            self,
+        )
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        try:
+            self.cycle_overlay_states.set_order(self.plan_id, dialog.ordered_doll_ids())
+        except Exception as exc:
+            show_error(self, "스킬사이클 순서 저장 실패", exc)
+            return
+        if self._skill_cycle_overlay is not None:
+            try:
+                self._skill_cycle_overlay.close()
+            except RuntimeError:
+                pass
+            self._skill_cycle_overlay = None
+
+    def _show_skill_cycle_overlay(self) -> None:
+        if not self.plan_id:
+            return
+        try:
+            plan = self.svc.get(self.plan_id)
+            rows = self._skill_cycle_member_rows(plan)
+        except Exception as exc:
+            show_error(self, "스킬사이클 오버레이", exc)
+            return
+        if not any(any(str(action or "").strip() for action in row.get("actions") or []) for row in rows):
+            QMessageBox.information(
+                self,
+                "스킬사이클 오버레이",
+                "현재 제대에 저장된 제대 전용 스킬 사이클이 없습니다.\n각 인형의 '스킬 사이클'에서 먼저 저장해 주세요.",
+            )
+            return
+        available = [int(row.get("doll_id") or 0) for row in rows]
+        ordered_ids = self.cycle_overlay_states.order_for(self.plan_id, available)
+        rank = {doll_id: index for index, doll_id in enumerate(ordered_ids)}
+        rows.sort(key=lambda row: (rank.get(int(row.get("doll_id") or 0), 999), int(row.get("position") or 0)))
+        if self._skill_cycle_overlay is not None:
+            try:
+                self._skill_cycle_overlay.close()
+            except RuntimeError:
+                pass
+            self._skill_cycle_overlay = None
+        overlay = FormationSkillCycleOverlayWindow(
+            plan_id=self.plan_id,
+            plan_name=str(plan.get("name") or f"제대 {self.plan_id}"),
+            members=rows,
+            saved_state=self.cycle_overlay_states.state_for(self.plan_id),
+        )
+        overlay.stateSaved.connect(self._skill_cycle_overlay_state_saved)
+        overlay.destroyed.connect(lambda _obj=None, target=overlay: self._forget_skill_cycle_overlay(target))
+        self._skill_cycle_overlay = overlay
+        overlay.show()
+        overlay.raise_()
+        overlay.activateWindow()
+
+    def _skill_cycle_overlay_state_saved(self, plan_id: int, state: object) -> None:
+        if not isinstance(state, dict):
+            return
+        try:
+            self.cycle_overlay_states.set_state(plan_id, state)
+        except Exception as exc:
+            self.refreshFailed.emit(f"스킬사이클 오버레이 위치를 저장하지 못했습니다: {exc}")
+
+    def _forget_skill_cycle_overlay(self, overlay: FormationSkillCycleOverlayWindow) -> None:
+        if self._skill_cycle_overlay is overlay:
+            self._skill_cycle_overlay = None
 
     def _optimize(self) -> None:
         if not self.plan_id:

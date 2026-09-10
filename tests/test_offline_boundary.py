@@ -43,8 +43,8 @@ def test_main_runtime_has_no_packet_game_installation_or_hidden_network_stack():
         for token in sorted(DENIED_TOKENS):
             if token in lowered:
                 violations.append(f"{rel}: contains {token}")
-        if "ctypes" in imports and rel != "src/gfl2tool/qtui/tactic_overlay.py":
-            violations.append(f"{rel}: ctypes outside overlay window integration")
+        if "ctypes" in imports and rel != "src/gfl2tool/qtui/overlay_runtime.py":
+            violations.append(f"{rel}: ctypes outside shared overlay runtime")
         if "urllib" in imports or "requests" in imports or "httpx" in imports:
             approved = {
                 "src/gfl2tool/services/remote_catalog.py",

@@ -21,6 +21,7 @@ from ... import reference
 from ...repository import Repository
 from ...services.dolls import DollCharacterResolver
 from ...services.formations import FormationService
+from ...services.formation_support_optimizer import FormationSupportOptimizer
 from ...services.optimizer import EquipmentOptimizer
 from ...services.remolding_allocation_priority import RemoldingAllocationPriorityStore
 from ..data import remolding_meta
@@ -214,9 +215,14 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.result_detail.setEnabled(False)
         self.priority_btn = QPushButton("배치 우선순위")
         self.priority_btn.setToolTip("이 제대에서 좋은 리몰딩을 먼저 배정받을 인형 순서를 정합니다.")
+        self.support_optimize_btn = QPushButton("서포터 인형 최적화")
+        self.support_optimize_btn.setToolTip(
+            "제대 속성을 분석해 서포터의 공격 강화 Lv.6과 중복 불가 협동 옵션을 제대 전용 목표로 자동 설정합니다."
+        )
         action_row.addWidget(self.member_detail)
         action_row.addWidget(self.result_detail)
         action_row.addWidget(self.priority_btn)
+        action_row.addWidget(self.support_optimize_btn)
         action_row.addStretch(1)
         self.calc = BusyButton("추천 배치 계산")
         self.calc.setObjectName("AccentButton")
@@ -237,6 +243,7 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.member_detail.clicked.connect(self._open_selected_member_editor)
         self.result_detail.clicked.connect(self._open_selected_result)
         self.priority_btn.clicked.connect(self._edit_priority_order)
+        self.support_optimize_btn.clicked.connect(self._optimize_support_targets)
         self.calc.clicked.connect(self.calculate)
         self.apply.clicked.connect(self.apply_result)
 
@@ -295,6 +302,73 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.result_detail.setEnabled(False)
         self.summary.setText("배치 우선순위를 변경했습니다. 추천 배치를 다시 계산하세요.")
         self._show_initial_members()
+
+    def _optimize_support_targets(self) -> None:
+        optimizer = FormationSupportOptimizer(self.repo)
+        try:
+            proposal = optimizer.build_plan(
+                self.plan_id,
+                character_priority_order=list(self.character_priority_order),
+            )
+        except Exception as exc:
+            show_error(self, "서포터 인형 최적화 실패", exc)
+            return
+        supports = list(proposal.get("supports") or [])
+        if not supports:
+            QMessageBox.information(self, "서포터 인형 최적화", "현재 제대에 서포터 인형이 없습니다.")
+            return
+        option_names = dict(proposal.get("option_names") or {})
+        element_labels = list(proposal.get("element_labels") or [])
+        lines = [
+            "기본 서포터: 공격 강화 Lv.6을 필수 목표로 추가",
+            "협동 옵션은 제대 전체에서 같은 옵션을 한 번만 사용",
+            "속성 협동은 서포터 본인 속성과 무관하게 딜러 제대 속성을 기준으로 배정",
+            "협동 2종 담당 서포터: 공격 강화 목표를 빼고 협동 2종을 1순위로 설정",
+        ]
+        if element_labels:
+            lines.append("감지 속성: " + ", ".join(element_labels))
+        lines.append("")
+        for item in supports:
+            coop_names = [option_names.get(key, key) for key in item.cooperation_keys]
+            coop_text = ", ".join(coop_names) if coop_names else "협동 배정 없음"
+            suffix = " · 협동 2종 최우선(기존 서포터 부가 목표 유지)" if item.simplified else ""
+            lines.append(f"{item.allocation_rank}순위 · {item.name}: {coop_text}{suffix}")
+        unassigned = list(proposal.get("unassigned_cooperations") or [])
+        if unassigned:
+            lines.append("")
+            lines.append(
+                "서포터 수 대비 협동 목표 2개 제한으로 미배정: "
+                + ", ".join(option_names.get(key, key) for key in unassigned)
+            )
+        answer = QMessageBox.question(
+            self,
+            "서포터 인형 최적화",
+            "다음 제대 전용 리몰딩 목표를 적용할까요?\n\n" + "\n".join(lines) +
+            "\n\n적용 후 '추천 배치 계산'을 다시 실행하면 새 목표가 반영됩니다.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            optimizer.apply_plan(self.plan_id, proposal)
+        except Exception as exc:
+            show_error(self, "서포터 인형 최적화 저장 실패", exc)
+            return
+        self.result = None
+        self._result_request_token = None
+        self._result_visuals.clear()
+        self._preview_dirty = False
+        self.inline_pattern.set_summary(None)
+        self.apply.setEnabled(False)
+        self.result_detail.setEnabled(False)
+        self.summary.setText(
+            f"서포터 {len(supports)}명의 제대 전용 목표를 갱신했습니다. 새 목표로 추천 배치를 다시 계산하세요."
+        )
+        self._show_initial_members()
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "request_refresh"):
+            parent.request_refresh()
 
     @staticmethod
     def _selected_categories() -> set[str]:
@@ -473,6 +547,7 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.calc.set_busy(True, "계산 중…")
         self.close_button.setEnabled(False)
         self.priority_btn.setEnabled(False)
+        self.support_optimize_btn.setEnabled(False)
         self.apply.setEnabled(False)
         self._result_request_token = None
         self.summary.setText("보유 리몰딩을 기준으로 제대 전체 배치를 계산하고 있습니다…")
@@ -506,6 +581,7 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.calc.set_busy(False)
         self.close_button.setEnabled(True)
         self.priority_btn.setEnabled(True)
+        self.support_optimize_btn.setEnabled(True)
 
     def _optimization_ready(self, payload) -> None:
         request_token, worker_start, worker_end, result = payload

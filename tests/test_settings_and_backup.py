@@ -9,6 +9,7 @@ from gfl2tool.settings import (
     OverlayHotkeys,
     TacticVisualSettings,
     normalize_optional_color,
+    normalize_overlay_min_font_pt,
     validate_overlay_hotkeys,
     windows_hotkey_keys,
 )
@@ -38,8 +39,15 @@ def test_app_settings_round_trip_with_isolated_qsettings(tmp_path):
         OverlayHotkeys("Ctrl+Shift+Left", "Ctrl+Shift+Right", "Ctrl+Shift+F8")
     )
     settings.set_overlay_appearance(
-        OverlayAppearance(width=720, height=820, background="#111111", accent="#FF7A20")
+        OverlayAppearance(
+            width=720,
+            height=820,
+            background="#111111",
+            accent="#FF7A20",
+            minimum_font_pt=11,
+        )
     )
+    settings.set_formation_cycle_minimum_font_pt(12)
     settings.set_tactic_visuals(
         TacticVisualSettings(boss="#AA2200", cover="#556677")
     )
@@ -55,8 +63,13 @@ def test_app_settings_round_trip_with_isolated_qsettings(tmp_path):
         "Ctrl+Shift+Left", "Ctrl+Shift+Right", "Ctrl+Shift+F8"
     )
     assert restored.overlay_appearance() == OverlayAppearance(
-        width=720, height=820, background="#111111", accent="#FF7A20"
+        width=720,
+        height=820,
+        background="#111111",
+        accent="#FF7A20",
+        minimum_font_pt=11,
     )
+    assert restored.formation_cycle_minimum_font_pt() == 12
     assert restored.tactic_visuals() == TacticVisualSettings(
         boss="#AA2200", cover="#556677"
     )
@@ -76,6 +89,13 @@ def test_app_settings_ignores_legacy_worker_count_snapshot(tmp_path):
     assert settings.theme() == "dark"
     assert "worker_count" not in settings.snapshot()
 
+
+
+def test_overlay_minimum_font_normalization_is_bounded():
+    assert normalize_overlay_min_font_pt(1) == 6
+    assert normalize_overlay_min_font_pt(12) == 12
+    assert normalize_overlay_min_font_pt(999) == 18
+    assert normalize_overlay_min_font_pt("bad") == 10
 
 def test_windows_hotkey_parser_supports_current_ui_choices():
     assert windows_hotkey_keys("Ctrl+Alt+Left") == (0x11, 0x12, 0x25)

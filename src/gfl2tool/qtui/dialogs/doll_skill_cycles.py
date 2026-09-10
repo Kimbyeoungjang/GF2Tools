@@ -5,6 +5,7 @@ from collections.abc import Callable
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QDialog,
     QHBoxLayout,
     QLabel,
@@ -15,6 +16,8 @@ from PySide6.QtWidgets import (
 )
 
 from ...services.doll_skill_cycles import DollSkillCycleStore, MAX_TURNS
+from ...services.formation_share import decode_skill_cycle_share, encode_skill_cycle_share
+from .share_code import prompt_share_code
 from ..widgets import configure_table_view, dialog_layout, page_title
 
 
@@ -41,8 +44,8 @@ class DollSkillCycleDialog(QDialog):
         self._sync_to = sync_to
 
         self.setWindowTitle(f"{self.doll_name} · 스킬 사이클")
-        self.resize(760, 660)
-        self.setMinimumSize(620, 500)
+        self.resize(1040, 760)
+        self.setMinimumSize(760, 560)
         root = dialog_layout(self)
         root.addWidget(page_title(f"{self.doll_name} · T1~Tn 스킬 사이클"))
 
@@ -75,7 +78,15 @@ class DollSkillCycleDialog(QDialog):
         edit_row.addWidget(add)
         edit_row.addWidget(duplicate)
         edit_row.addWidget(remove)
+        share_copy = QPushButton("공유 코드 복사")
+        share_import = QPushButton("공유 코드 불러오기")
+        share_copy.setToolTip("현재 표의 스킬 사이클만 GFL2T:// 공유 코드로 복사합니다.")
+        share_import.setToolTip("받은 스킬 사이클 공유 코드에서 이 인형의 사이클을 불러옵니다.")
+        share_copy.clicked.connect(self._copy_share_code)
+        share_import.clicked.connect(self._import_share_code)
         edit_row.addStretch(1)
+        edit_row.addWidget(share_copy)
+        edit_row.addWidget(share_import)
         edit_row.addWidget(clear)
         root.addLayout(edit_row)
 
@@ -212,6 +223,39 @@ class DollSkillCycleDialog(QDialog):
         if result is False:
             return
         QMessageBox.information(self, "스킬 사이클 동기화", "현재 사이클을 선택한 대상에 복사했습니다.")
+
+    def _copy_share_code(self) -> None:
+        try:
+            code = encode_skill_cycle_share([{
+                "doll_id": self.doll_id,
+                "name": self.doll_name,
+                "actions": self._actions(),
+            }])
+        except Exception as exc:
+            QMessageBox.warning(self, "스킬 사이클 공유", str(exc))
+            return
+        QApplication.clipboard().setText(code)
+        QMessageBox.information(self, "스킬 사이클 공유", "현재 인형의 스킬 사이클 공유 코드를 복사했습니다.")
+
+    def _import_share_code(self) -> None:
+        code = prompt_share_code(
+            self,
+            title="스킬 사이클 공유 코드 불러오기",
+            placeholder="받은 GFL2T://share/skill-cycle/... 공유 코드를 붙여넣으세요.",
+        )
+        if not code:
+            return
+        try:
+            shared = decode_skill_cycle_share(code)
+            member = next((row for row in shared.members if row.doll_id == self.doll_id), None)
+            if member is None:
+                names = ", ".join(row.name or str(row.doll_id) for row in shared.members)
+                raise ValueError(f"이 공유 코드에는 {self.doll_name}의 사이클이 없습니다. 포함 인형: {names}")
+        except Exception as exc:
+            QMessageBox.warning(self, "스킬 사이클 공유 코드", str(exc))
+            return
+        self._load(list(member.actions))
+        QMessageBox.information(self, "스킬 사이클 공유", "공유 코드의 사이클을 표에 불러왔습니다. 저장을 눌러 확정하세요.")
 
     def _accept(self) -> None:
         self.store.set_actions(self.doll_id, self._actions())

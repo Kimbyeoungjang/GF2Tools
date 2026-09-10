@@ -9,6 +9,7 @@ from typing import Any, Callable, Iterable
 from .. import reference
 from ..repository import Repository
 from .dolls import DollCharacterResolver
+from .formation_support_optimizer import COOP_KEYS
 from .remolding_recommendation import RemoldingRecommendationService
 
 # The current planner owns one physical equipment domain: remoldings.
@@ -1356,7 +1357,17 @@ class EquipmentOptimizer:
                     continue
                 scored = self.recommendation.score_option(key, str(option_key))
                 if not scored.get("eligible"):
-                    continue
+                    # Formation support presets may intentionally place a team-wide
+                    # elemental cooperation option on a support of another element.
+                    # This is a formation-only exception: the ordinary character
+                    # recommendation UI keeps its stricter element eligibility.
+                    character = self.recommendation.get_character(key)
+                    formation_coop_override = (
+                        str(character.get("dollType") or "") == "support"
+                        and str(option_key) in COOP_KEYS
+                    )
+                    if not formation_coop_override:
+                        continue
                 spec = self.recommendation.normalize_target_spec(
                     requested,
                     int(option.get("maxLevel") or 0),

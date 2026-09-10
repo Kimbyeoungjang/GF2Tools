@@ -44,6 +44,7 @@ PROHIBITED_RUNTIME_TOKENS = (
     "ReadProcessMemory", "OpenProcess", "CreateToolhelp32Snapshot",
     "Npcap", "WinPcap", "protobuf_wire",
 )
+APPROVED_CTYPES_MODULES = {"src/gfl2tool/qtui/overlay_runtime.py"}
 
 ACTIVE_TEXT_FILES = (
     "bootstrap.py",
@@ -232,8 +233,8 @@ def audit(expected_version: str) -> dict[str, object]:
         denied = sorted(imported_roots & PROHIBITED_RUNTIME_IMPORT_ROOTS)
         if denied:
             runtime_boundary_violations.append(f"forbidden runtime import {denied}: {rel}")
-        if "ctypes" in imported_roots and rel.as_posix() != "src/gfl2tool/qtui/tactic_overlay.py":
-            runtime_boundary_violations.append(f"ctypes outside overlay window integration: {rel}")
+        if "ctypes" in imported_roots and rel.as_posix() not in APPROVED_CTYPES_MODULES:
+            runtime_boundary_violations.append(f"ctypes outside shared overlay runtime: {rel}")
         if "urllib" in imported_roots or "requests" in imported_roots or "httpx" in imported_roots:
             approved_network = {
                 "src/gfl2tool/services/remote_catalog.py",

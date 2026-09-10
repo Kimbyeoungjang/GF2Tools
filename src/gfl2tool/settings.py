@@ -6,6 +6,18 @@ from dataclasses import dataclass
 
 
 _HEX_COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
+OVERLAY_MIN_FONT_PT = 6
+OVERLAY_MAX_FONT_PT = 18
+DEFAULT_OVERLAY_MIN_FONT_PT = 10
+
+
+
+def normalize_overlay_min_font_pt(value: object) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = DEFAULT_OVERLAY_MIN_FONT_PT
+    return max(OVERLAY_MIN_FONT_PT, min(OVERLAY_MAX_FONT_PT, parsed))
 
 
 def recommended_worker_count() -> int:
@@ -49,6 +61,7 @@ class OverlayAppearance:
     background: str = ""
     text: str = ""
     accent: str = ""
+    minimum_font_pt: int = DEFAULT_OVERLAY_MIN_FONT_PT
 
     def normalized(self) -> "OverlayAppearance":
         return OverlayAppearance(
@@ -57,6 +70,7 @@ class OverlayAppearance:
             background=normalize_optional_color(self.background),
             text=normalize_optional_color(self.text),
             accent=normalize_optional_color(self.accent),
+            minimum_font_pt=normalize_overlay_min_font_pt(self.minimum_font_pt),
         )
 
     def as_dict(self) -> dict[str, object]:
@@ -67,6 +81,7 @@ class OverlayAppearance:
             "background": value.background,
             "text": value.text,
             "accent": value.accent,
+            "minimum_font_pt": value.minimum_font_pt,
         }
 
 

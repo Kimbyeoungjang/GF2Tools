@@ -35,6 +35,7 @@ USER_DATASET_LABELS = {
     "doll_categories": "인형 사용자 분류",
     "doll_skill_cycles": "인형 스킬 사이클",
     "formation_member_preferences": "제대 인형 이미지·스킬 사이클",
+    "formation_cycle_overlay_state": "제대 스킬 사이클 오버레이 위치",
     "remolding_allocation_priority": "리몰딩 자동 배치 우선순위",
     "equipment_setup": "장비·키 사용자 데이터",
     "app_settings": "프로그램 설정",
@@ -74,6 +75,7 @@ _FILE_GROUPS: dict[str, tuple[str, ...]] = {
     "doll_categories": ("doll_categories.json",),
     "doll_skill_cycles": ("doll_skill_cycles.json",),
     "formation_member_preferences": ("formation_member_preferences.json",),
+    "formation_cycle_overlay_state": ("formation_cycle_overlay_states.json",),
     "remolding_allocation_priority": ("remolding_allocation_priorities.json",),
     "equipment_setup": ("master_data/tactic_equipment_user.json",),
 }

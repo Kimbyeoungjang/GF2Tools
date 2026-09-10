@@ -30,6 +30,62 @@ class FormationService:
         with self.repo.transaction():
             return self._insert_plan_uncommitted(name, notes)
 
+    def _unique_shared_name(self, requested: str) -> str:
+        base = str(requested or "공유 제대").strip()[:100] or "공유 제대"
+        existing = {
+            str(row["name"])
+            for row in self.repo.con.execute("SELECT name FROM formation_plans")
+            if row["name"]
+        }
+        candidate = f"{base} (공유)"[:100]
+        if candidate not in existing:
+            return candidate
+        for index in range(2, 1000):
+            suffix = f" (공유 {index})"
+            candidate = f"{base[:max(1, 100 - len(suffix))]}{suffix}"
+            if candidate not in existing:
+                return candidate
+        raise ValueError("공유 제대 이름을 만들 수 없습니다. 기존 제대 이름을 정리한 뒤 다시 시도하세요.")
+
+    def create_shared(self, name: str, members: list[dict[str, Any]]) -> int:
+        """Create a formation-only shared plan atomically.
+
+        Shared links deliberately carry no remolding assignments or targets.
+        Every referenced Doll must already exist in the recipient's owned Doll
+        table; otherwise the whole import is rejected before a plan is created.
+        """
+        normalized: list[tuple[int, int]] = []
+        seen_positions: set[int] = set()
+        seen_dolls: set[int] = set()
+        missing: list[str] = []
+        for row in members[: self.MAX_MEMBERS]:
+            try:
+                position = int(row.get("position") or 0)
+                doll_id = int(row.get("doll_id") or 0)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if not 1 <= position <= self.MAX_MEMBERS or doll_id <= 0:
+                continue
+            if position in seen_positions or doll_id in seen_dolls:
+                raise ValueError("공유 제대 데이터에 슬롯 또는 인형이 중복되어 있습니다.")
+            seen_positions.add(position)
+            seen_dolls.add(doll_id)
+            owned = self.repo.con.execute("SELECT name FROM dolls WHERE doll_id=?", (doll_id,)).fetchone()
+            if owned is None:
+                label = str(row.get("name") or reference.dolls().get(doll_id) or doll_id)
+                missing.append(label)
+            normalized.append((position, doll_id))
+        if not normalized:
+            raise ValueError("공유 제대에 가져올 인형이 없습니다.")
+        if missing:
+            raise ValueError("현재 보유 데이터에 없는 인형이 있습니다: " + ", ".join(missing))
+        shared_name = self._unique_shared_name(name)
+        with self.repo.transaction():
+            plan_id = self._insert_plan_uncommitted(shared_name)
+            for position, doll_id in sorted(normalized):
+                self._set_member_uncommitted(plan_id, position, doll_id)
+        return plan_id
+
     def list(self) -> list[dict[str, Any]]:
         return [
             dict(row)

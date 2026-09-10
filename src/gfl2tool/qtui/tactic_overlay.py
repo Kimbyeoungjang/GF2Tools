@@ -1,26 +1,38 @@
 from __future__ import annotations
 
-import sys
 from typing import Any
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QSizeGrip,
     QSlider,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from ..settings import OverlayAppearance
+from ..settings import (
+    OVERLAY_MAX_FONT_PT,
+    OVERLAY_MIN_FONT_PT,
+    OverlayAppearance,
+    windows_hotkey_keys,
+)
 from ..tactics import Tactic
-from ..settings import windows_hotkey_keys
 from . import theme
 from .app_settings import AppSettings
+from .overlay_runtime import (
+    AspectRatioSizeGrip,
+    hotkey_active,
+    load_windows_user32,
+    overlay_font_point_size,
+    proportional_overlay_scale,
+    scaled_overlay_value,
+    set_click_through,
+)
 from .dialogs.tactic_visuals import TacticVisualSettingsDialog
 from .tactic_widgets import TacticGridWidget
 from .widgets import dialog_layout
@@ -34,7 +46,7 @@ class _OverlayAppearanceDialog(QDialog):
         self.overlay = overlay
         self.setWindowTitle("오버레이 표시 조절")
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.resize(500, 260)
+        self.resize(500, 330)
         root = dialog_layout(self)
 
         intro = QLabel(
@@ -56,6 +68,26 @@ class _OverlayAppearanceDialog(QDialog):
         self.opacity_value = QLabel()
         self.opacity_slider = self._slider(25, 100, overlay.opacity_slider.value(), self._opacity_changed)
         self._add_slider_row(root, "투명도", self.opacity_slider, self.opacity_value)
+
+        font_row = QHBoxLayout()
+        font_row.addWidget(QLabel("최소 글씨"))
+        self.minimum_font = QSpinBox()
+        self.minimum_font.setRange(OVERLAY_MIN_FONT_PT, OVERLAY_MAX_FONT_PT)
+        self.minimum_font.setSuffix(" pt")
+        self.minimum_font.setValue(overlay.minimum_font_point_size)
+        self.minimum_font.setToolTip("창을 줄여도 오버레이 글씨가 이 크기보다 작아지지 않습니다.")
+        self.minimum_font.valueChanged.connect(self._minimum_font_changed)
+        font_row.addWidget(self.minimum_font)
+        font_row.addStretch(1)
+        root.addLayout(font_row)
+
+        size_row = QHBoxLayout()
+        size_row.addWidget(QLabel("크기"))
+        reset_size = QPushButton("기본 크기")
+        reset_size.clicked.connect(self._reset_size)
+        size_row.addWidget(reset_size)
+        size_row.addStretch(1)
+        root.addLayout(size_row)
 
         color_row = QHBoxLayout()
         color_row.addWidget(QLabel("색상"))
@@ -95,16 +127,29 @@ class _OverlayAppearanceDialog(QDialog):
 
     def _width_changed(self, value: int) -> None:
         self.overlay.resize(value, self.overlay.height())
-        self.overlay._persist_appearance_size()
+        self.overlay._schedule_appearance_persist()
         self._sync_labels()
 
     def _height_changed(self, value: int) -> None:
         self.overlay.resize(self.overlay.width(), value)
-        self.overlay._persist_appearance_size()
+        self.overlay._schedule_appearance_persist()
         self._sync_labels()
 
     def _opacity_changed(self, value: int) -> None:
         self.overlay.opacity_slider.setValue(value)
+        self._sync_labels()
+
+    def _minimum_font_changed(self, value: int) -> None:
+        self.overlay.set_minimum_font_point_size(value, persist=True)
+
+    def _reset_size(self) -> None:
+        defaults = OverlayAppearance()
+        self.overlay.reset_to_default_size()
+        width_blocker = QSignalBlocker(self.width_slider)
+        height_blocker = QSignalBlocker(self.height_slider)
+        self.width_slider.setValue(defaults.width)
+        self.height_slider.setValue(defaults.height)
+        del width_blocker, height_blocker
         self._sync_labels()
 
     def _open_tactic_colors(self) -> None:
@@ -139,9 +184,17 @@ class TacticOverlayWindow(QWidget):
         self._window_origin: QPoint | None = None
         self._key_state: dict[str, bool] = {}
         self._global_hotkeys: dict[str, tuple[tuple[int, ...], object]] = {}
-        self._user32 = self._load_windows_user32() if sys.platform == "win32" else None
+        self._user32 = load_windows_user32()
         self._settings = AppSettings()
         self._appearance = self._settings.overlay_appearance()
+        self._ui_scale = 1.0
+        self._base_width = OverlayAppearance().width
+        self._base_height = OverlayAppearance().height
+        self._applying_scale = False
+        self._size_persist_timer = QTimer(self)
+        self._size_persist_timer.setSingleShot(True)
+        self._size_persist_timer.setInterval(180)
+        self._size_persist_timer.timeout.connect(self._persist_appearance_size)
         self.setWindowTitle("GFL2 택틱 오버레이")
         self.setWindowFlags(
             Qt.WindowType.Tool
@@ -157,81 +210,66 @@ class TacticOverlayWindow(QWidget):
         self._global_poll = QTimer(self)
         self._global_poll.setInterval(50)
         self._global_poll.timeout.connect(self._poll_global_hotkeys)
-        if sys.platform == "win32":
+        if self._user32 is not None:
             self._global_poll.start()
         self._refresh()
 
-    @staticmethod
-    def _load_windows_user32():
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            user32 = ctypes.WinDLL("user32", use_last_error=True)
-            get_style = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
-            set_style = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
-            get_style.argtypes = [wintypes.HWND, ctypes.c_int]
-            get_style.restype = ctypes.c_ssize_t
-            set_style.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-            set_style.restype = ctypes.c_ssize_t
-            user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
-            user32.GetAsyncKeyState.restype = ctypes.c_short
-            return user32
-        except (AttributeError, OSError, TypeError):
-            return None
+    @property
+    def minimum_font_point_size(self) -> int:
+        return int(self._appearance.minimum_font_pt)
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        self._root_layout = QVBoxLayout(self)
+        self._root_layout.setContentsMargins(8, 8, 8, 8)
+        self._root_layout.setSpacing(6)
 
-        title_row = QHBoxLayout()
+        self._title_row = QHBoxLayout()
         self.title_label = QLabel()
         self.title_label.setObjectName("OverlayTitle")
-        title_row.addWidget(self.title_label, 1)
+        self._title_row.addWidget(self.title_label, 1)
         self.appearance_button = QPushButton("⚙ 표시 설정")
         self.appearance_button.setToolTip("오버레이가 떠 있는 상태에서 크기·투명도를 조절하고 색상 설정 창을 엽니다.")
         self.appearance_button.clicked.connect(self._show_appearance_dialog)
-        title_row.addWidget(self.appearance_button)
-        root.addLayout(title_row)
+        self._title_row.addWidget(self.appearance_button)
+        self._root_layout.addLayout(self._title_row)
 
         self.grid = TacticGridWidget(self.tactic, editable=False)
         self.grid.setMinimumSize(360, 360)
-        root.addWidget(self.grid, 1)
+        self._root_layout.addWidget(self.grid, 1)
 
         self.cycle = QLabel()
         self.cycle.setWordWrap(True)
         self.cycle.setObjectName("OverlayCycle")
-        root.addWidget(self.cycle)
+        self._root_layout.addWidget(self.cycle)
 
         self.note = QLabel()
         self.note.setWordWrap(True)
         self.note.setObjectName("OverlayNote")
-        root.addWidget(self.note)
+        self._root_layout.addWidget(self.note)
 
         self.controls_widget = QWidget(self)
-        controls = QHBoxLayout(self.controls_widget)
-        controls.setContentsMargins(0, 0, 0, 0)
+        self._controls_layout = QHBoxLayout(self.controls_widget)
+        self._controls_layout.setContentsMargins(0, 0, 0, 0)
         self.previous_button = QPushButton("◀ 이전")
         self.next_button = QPushButton("다음 ▶")
         self.lock_button = QPushButton("🔓 조작 가능")
         self.close_button = QPushButton("닫기")
-        self.size_grip = QSizeGrip(self.controls_widget)
+        self.size_grip = AspectRatioSizeGrip(self.controls_widget, target=self)
         # Keep the visual affordance compact but give the lower-right resize
         # handle a more forgiving mouse hit area than Qt's tiny default.
         self.size_grip.setFixedSize(26, 26)
-        self.size_grip.setToolTip("끌어서 오버레이 크기 조절")
+        self.size_grip.setToolTip("끌어서 오버레이 크기 조절 · Shift를 누른 채 끌면 현재 비율 유지")
         self.previous_button.clicked.connect(self.previous_step)
         self.next_button.clicked.connect(self.next_step)
         self.lock_button.clicked.connect(self.toggle_lock)
         self.close_button.clicked.connect(self.close)
-        controls.addWidget(self.previous_button)
-        controls.addWidget(self.next_button)
-        controls.addWidget(self.lock_button)
-        controls.addStretch(1)
-        controls.addWidget(self.close_button)
-        controls.addWidget(self.size_grip)
-        root.addWidget(self.controls_widget)
+        self._controls_layout.addWidget(self.previous_button)
+        self._controls_layout.addWidget(self.next_button)
+        self._controls_layout.addWidget(self.lock_button)
+        self._controls_layout.addStretch(1)
+        self._controls_layout.addWidget(self.close_button)
+        self._controls_layout.addWidget(self.size_grip)
+        self._root_layout.addWidget(self.controls_widget)
 
         # Opacity is adjusted from the display-settings dialog.  Keep the
         # slider as an internal value/signal source for saved-state backwards
@@ -308,36 +346,47 @@ class TacticOverlayWindow(QWidget):
         self.controls_widget.setVisible(bool(visible))
 
     def _set_click_through(self, enabled: bool) -> None:
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, enabled)
-        if self._user32 is None:
+        set_click_through(self, self._user32, enabled)
+
+    def _apply_ui_scale(self, scale: float) -> None:
+        if self._applying_scale:
             return
+        self._applying_scale = True
         try:
-            hwnd = int(self.winId())
-            gwl_exstyle = -20
-            ws_ex_transparent = 0x00000020
-            ws_ex_layered = 0x00080000
-            get_style = getattr(self._user32, "GetWindowLongPtrW", self._user32.GetWindowLongW)
-            set_style = getattr(self._user32, "SetWindowLongPtrW", self._user32.SetWindowLongW)
-            style = int(get_style(hwnd, gwl_exstyle))
-            if enabled:
-                style |= ws_ex_transparent | ws_ex_layered
-            else:
-                style &= ~ws_ex_transparent
-            set_style(hwnd, gwl_exstyle, style)
-        except (AttributeError, OSError, TypeError, ValueError):
-            return
+            self._ui_scale = max(0.65, min(2.40, float(scale)))
+            margin = scaled_overlay_value(8, self._ui_scale)
+            self._root_layout.setContentsMargins(margin, margin, margin, margin)
+            self._root_layout.setSpacing(scaled_overlay_value(6, self._ui_scale))
+            self._controls_layout.setSpacing(scaled_overlay_value(6, self._ui_scale))
+            grid_min = scaled_overlay_value(360, self._ui_scale, minimum=240)
+            self.grid.setMinimumSize(grid_min, grid_min)
+            grip = scaled_overlay_value(26, self._ui_scale, minimum=18)
+            self.size_grip.setFixedSize(grip, grip)
+            self._apply_appearance_style()
+            self.updateGeometry()
+        finally:
+            self._applying_scale = False
 
     def _apply_appearance_style(self) -> None:
-        # Window chrome follows the application theme. User color customization
-        # is intentionally limited to the five tactic palette groups so the
-        # overlay cannot end up with several overlapping color systems.
+        # The same readability floor is applied to chrome and board labels, while
+        # normal resizing still scales everything proportionally above that floor.
+        scale = self._ui_scale
+        minimum_font_pt = self.minimum_font_point_size
+        title_pt = overlay_font_point_size(11.0, scale, minimum_font_pt)
+        body_pt = overlay_font_point_size(10.0, scale, minimum_font_pt)
+        button_pt = overlay_font_point_size(9.0, scale, minimum_font_pt)
+        radius = scaled_overlay_value(5, scale)
+        pad_v = scaled_overlay_value(3, scale)
+        pad_h = scaled_overlay_value(7, scale)
         self.setStyleSheet(
             "QWidget#TacticOverlay {"
             f"background-color: {theme.PANEL}; color: {theme.TEXT}; border: 1px solid {theme.ACCENT};"
             "}"
-            f"QLabel#OverlayTitle {{ color: {theme.ACCENT}; font-weight: 700; }}"
-            f"QLabel#OverlayCycle, QLabel#OverlayNote {{ color: {theme.TEXT}; }}"
+            f"QLabel#OverlayTitle {{ color: {theme.ACCENT}; font-size: {title_pt:.2f}pt; font-weight: 700; }}"
+            f"QLabel#OverlayCycle, QLabel#OverlayNote {{ color: {theme.TEXT}; font-size: {body_pt:.2f}pt; }}"
+            f"QPushButton {{ font-size: {button_pt:.2f}pt; border-radius: {radius}px; padding: {pad_v}px {pad_h}px; }}"
         )
+        self.grid.set_minimum_font_point_size(minimum_font_pt)
         self.grid.refresh_theme()
 
     def _persist_appearance(self) -> None:
@@ -351,8 +400,27 @@ class TacticOverlayWindow(QWidget):
             background=self._appearance.background,
             text=self._appearance.text,
             accent=self._appearance.accent,
+            minimum_font_pt=self._appearance.minimum_font_pt,
         ).normalized()
         self._persist_appearance()
+
+    def _schedule_appearance_persist(self) -> None:
+        """Debounce QSettings writes while a resize grip or slider is moving."""
+        self._size_persist_timer.start()
+
+    def set_minimum_font_point_size(self, point_size: int, *, persist: bool = True) -> None:
+        payload = self._appearance.as_dict()
+        payload["minimum_font_pt"] = int(point_size)
+        self._appearance = OverlayAppearance(**payload).normalized()
+        self._apply_ui_scale(self._ui_scale)
+        if persist:
+            self._persist_appearance()
+
+    def reset_to_default_size(self) -> None:
+        defaults = OverlayAppearance()
+        self.resize(defaults.width, defaults.height)
+        self._apply_ui_scale(1.0)
+        self._schedule_appearance_persist()
 
     def set_appearance_color(self, key: str, value: str, *, persist: bool = True) -> None:
         payload = self._appearance.as_dict()
@@ -376,7 +444,14 @@ class TacticOverlayWindow(QWidget):
         appearance = app_settings.overlay_appearance()
         self._appearance = appearance
         self.resize(appearance.width, appearance.height)
-        self._apply_appearance_style()
+        self._apply_ui_scale(
+            proportional_overlay_scale(
+                self.width(),
+                self.height(),
+                self._base_width,
+                self._base_height,
+            )
+        )
         actions = {
             "previous": (settings.previous, self.previous_step),
             "next": (settings.next, self.next_step),
@@ -397,9 +472,8 @@ class TacticOverlayWindow(QWidget):
             self._global_poll.stop()
             return
         try:
-            pressed = lambda vk: bool(self._user32.GetAsyncKeyState(vk) & 0x8000)
             for name, (keys, action) in self._global_hotkeys.items():
-                active = all(pressed(key) for key in keys)
+                active = hotkey_active(self._user32, keys)
                 previous = self._key_state.get(name, False)
                 if active and not previous:
                     action()
@@ -426,9 +500,18 @@ class TacticOverlayWindow(QWidget):
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
-        if hasattr(self, "_appearance") and self.isVisible():
-            # QSizeGrip and manual live controls both persist the final visual size.
-            self._persist_appearance_size()
+        if not hasattr(self, "_appearance") or self._applying_scale:
+            return
+        scale = proportional_overlay_scale(
+            self.width(),
+            self.height(),
+            self._base_width,
+            self._base_height,
+        )
+        if abs(scale - self._ui_scale) >= 0.01:
+            self._apply_ui_scale(scale)
+        if self.isVisible():
+            self._schedule_appearance_persist()
 
     def _state(self) -> dict[str, int]:
         return {
@@ -441,6 +524,7 @@ class TacticOverlayWindow(QWidget):
 
     def closeEvent(self, event: QCloseEvent):  # noqa: N802
         self._global_poll.stop()
+        self._size_persist_timer.stop()
         self._persist_appearance_size()
         if self.locked:
             self._set_click_through(False)

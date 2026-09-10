@@ -130,6 +130,7 @@ def _draw_arrow(
     color: QColor | None = None,
     background: QColor | None = None,
     width: float = 3.0,
+    minimum_label_pixel_size: float = 0.0,
 ) -> None:
     """Draw a line/arrowhead and an optional rasterized user caption."""
     dx = end.x() - start.x()
@@ -187,7 +188,7 @@ def _draw_arrow(
             caption,
             color=line_color,
             background=fill,
-            pixel_size=max(10.0, min(16.0, length * 0.09)),
+            pixel_size=max(float(minimum_label_pixel_size), 10.0, min(16.0, length * 0.09)),
             line_width=width,
         )
     finally:
@@ -227,10 +228,12 @@ def draw_tactic_step(
     *,
     show_previous: bool | None = None,
     background_alpha: int = 242,
+    minimum_font_point_size: float = 0.0,
 ) -> None:
     if not tactic.steps:
         return
     index = max(0, min(int(step_index), len(tactic.steps) - 1))
+    min_font_pt = max(0.0, float(minimum_font_point_size))
     rows, cols = tactic.grid_size(index)
     board = _board_geometry(bounds, rows, cols)
     painter.save()
@@ -253,7 +256,7 @@ def draw_tactic_step(
         painter.setPen(QPen(_color(theme.MUTED, 92), 2, Qt.PenStyle.DashLine))
         font = painter.font()
         font.setBold(True)
-        font.setPointSizeF(max(6.0, min(cw, ch) * 0.26))
+        font.setPointSizeF(max(min_font_pt, 6.0, min(cw, ch) * 0.26))
         painter.setFont(font)
         for marker in tactic.steps[index - 1].markers:
             if marker.kind == "unit":
@@ -274,6 +277,7 @@ def draw_tactic_step(
                 _cell_center(board, rows, cols, marker.row, marker.col),
                 _cell_center(board, rows, cols, end_row, end_col),
                 text=_arrow_marker_text(marker),
+                minimum_label_pixel_size=min_font_pt * (96.0 / 72.0),
             )
             continue
         rect = QRectF(
@@ -293,7 +297,7 @@ def draw_tactic_step(
             painter.setPen(_color(_visual("text", theme.TEXT)))
             font = painter.font()
             font.setBold(True)
-            font.setPointSizeF(max(7.0, min(rect.width(), rect.height()) * 0.11))
+            font.setPointSizeF(max(min_font_pt, 7.0, min(rect.width(), rect.height()) * 0.11))
             painter.setFont(font)
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, marker.label or "보스")
             continue
@@ -304,7 +308,7 @@ def draw_tactic_step(
             painter.setPen(_color(_visual("text", theme.TEXT)))
             font = painter.font()
             font.setBold(True)
-            font.setPointSizeF(max(8.0, min(cw, ch) * 0.34))
+            font.setPointSizeF(max(min_font_pt, 8.0, min(cw, ch) * 0.34))
             painter.setFont(font)
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, marker.label or "*")
             continue
@@ -316,14 +320,14 @@ def draw_tactic_step(
             painter.setPen(_color(_visual("text", theme.TEXT)))
             font = painter.font()
             font.setBold(True)
-            font.setPointSizeF(max(6.5, min(cw, ch) * 0.24))
+            font.setPointSizeF(max(min_font_pt, 6.5, min(cw, ch) * 0.24))
             painter.setFont(font)
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, (marker.label or "기타")[:12])
             continue
         painter.setPen(_color(_visual("unit", theme.TEXT)))
         font = painter.font()
         font.setBold(True)
-        font.setPointSizeF(max(7.0, min(cw, ch) * 0.31))
+        font.setPointSizeF(max(min_font_pt, 7.0, min(cw, ch) * 0.31))
         painter.setFont(font)
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, tactic.marker_label(marker)[:6])
     painter.restore()
@@ -364,10 +368,18 @@ class TacticGridWidget(QWidget):
         self._drag_tool: str | None = None
         self._drag_enable = True
         self._drag_seen: set[tuple[object, ...]] = set()
+        self._minimum_font_point_size = 0.0
         self.setMinimumSize(420, 420)
         self.setMouseTracking(True)
 
     def refresh_theme(self) -> None:
+        self.update()
+
+    def set_minimum_font_point_size(self, point_size: float) -> None:
+        value = max(0.0, float(point_size))
+        if abs(value - self._minimum_font_point_size) < 0.01:
+            return
+        self._minimum_font_point_size = value
         self.update()
 
     def sizeHint(self) -> QSize:
@@ -824,7 +836,13 @@ class TacticGridWidget(QWidget):
 
     def paintEvent(self, _event):  # noqa: N802
         painter = QPainter(self)
-        draw_tactic_step(painter, self.tactic, self.step_index, self.rect())
+        draw_tactic_step(
+            painter,
+            self.tactic,
+            self.step_index,
+            self.rect(),
+            minimum_font_point_size=self._minimum_font_point_size,
+        )
         rows, cols = self._grid_size()
         board = self._board()
         if self._hover_cell is not None and self.editable:
