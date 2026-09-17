@@ -93,6 +93,19 @@ def _cooking(p: QPainter) -> None:
     p.drawLine(QPointF(13.0, 16.1), QPointF(13.0, 17.5))
 
 
+def _affinity(p: QPainter) -> None:
+    # Heart/link motif: affection plus the bonded state.
+    path = QPainterPath(QPointF(10.0, 16.8))
+    path.cubicTo(8.8, 15.4, 3.7, 12.0, 3.7, 7.8)
+    path.cubicTo(3.7, 4.9, 5.5, 3.2, 7.8, 3.2)
+    path.cubicTo(9.2, 3.2, 10.0, 4.1, 10.0, 4.1)
+    path.cubicTo(10.0, 4.1, 10.8, 3.2, 12.2, 3.2)
+    path.cubicTo(14.5, 3.2, 16.3, 4.9, 16.3, 7.8)
+    path.cubicTo(16.3, 12.0, 11.2, 15.4, 10.0, 16.8)
+    p.drawPath(path)
+    p.drawLine(QPointF(7.0, 9.8), QPointF(13.0, 9.8))
+
+
 def _tactics(p: QPainter) -> None:
     p.drawEllipse(QPointF(10.0, 10.0), 5.5, 5.5)
     p.drawEllipse(QPointF(10.0, 10.0), 1.8, 1.8)
@@ -144,6 +157,7 @@ _DRAWERS: dict[str, Callable[[QPainter], None]] = {
     "formation": _formation,
     "remolding_optimizer": _optimizer,
     "cooking": _cooking,
+    "affinity": _affinity,
     "tactics": _tactics,
     "data_sync": _data_sync,
     "backup": _backup,

@@ -5,6 +5,7 @@ from typing import Any
 
 from .. import reference
 from ..repository import Repository, utc_now
+from .dolls import resolve_linked_owned_doll_row
 
 
 class FormationService:
@@ -12,6 +13,22 @@ class FormationService:
 
     def __init__(self, repo: Repository):
         self.repo = repo
+
+    def _owned_doll_row(self, doll_id: int) -> dict[str, Any] | None:
+        """Resolve direct and linked-form ownership without duplicating DB rows."""
+        doll_id = int(doll_id)
+        direct = self.repo.con.execute(
+            "SELECT doll_id,name FROM dolls WHERE doll_id=?",
+            (doll_id,),
+        ).fetchone()
+        if direct is not None:
+            return dict(direct)
+
+        stored_rows = [
+            dict(row)
+            for row in self.repo.con.execute("SELECT doll_id,name FROM dolls")
+        ]
+        return resolve_linked_owned_doll_row(stored_rows, doll_id)
 
     def _insert_plan_uncommitted(self, name: str, notes: str = "") -> int:
         name = name.strip()
@@ -51,8 +68,8 @@ class FormationService:
         """Create a formation-only shared plan atomically.
 
         Shared links deliberately carry no remolding assignments or targets.
-        Every referenced Doll must already exist in the recipient's owned Doll
-        table; otherwise the whole import is rejected before a plan is created.
+        Every referenced Doll must be owned directly or through a linked ownership
+        form; otherwise the whole import is rejected before a plan is created.
         """
         normalized: list[tuple[int, int]] = []
         seen_positions: set[int] = set()
@@ -70,7 +87,7 @@ class FormationService:
                 raise ValueError("공유 제대 데이터에 슬롯 또는 인형이 중복되어 있습니다.")
             seen_positions.add(position)
             seen_dolls.add(doll_id)
-            owned = self.repo.con.execute("SELECT name FROM dolls WHERE doll_id=?", (doll_id,)).fetchone()
+            owned = self._owned_doll_row(doll_id)
             if owned is None:
                 label = str(row.get("name") or reference.dolls().get(doll_id) or doll_id)
                 missing.append(label)
@@ -178,7 +195,7 @@ class FormationService:
         if not self.repo.con.execute("SELECT 1 FROM formation_plans WHERE id=?", (plan_id,)).fetchone():
             raise ValueError("제대 계획을 찾을 수 없습니다.")
 
-        doll_row = self.repo.con.execute("SELECT name FROM dolls WHERE doll_id=?", (doll_id,)).fetchone()
+        doll_row = self._owned_doll_row(doll_id)
         if doll_row is None:
             raise ValueError("선택한 인형이 현재 보유 데이터에 없습니다.")
 

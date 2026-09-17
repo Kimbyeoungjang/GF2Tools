@@ -419,9 +419,10 @@ def test_data_import_workspace_keeps_bundle_backup_rest_and_manual_ocr_paths():
     data_sync = _text("src/gfl2tool/qtui/pages/data_sync.py")
     assert '"사용자 CSV 묶음 가져오기…"' in data_sync
     assert '"GF2Tools 백업에서 복원…"' in data_sync
-    assert '"프로그램 데이터 자동 다운로드"' in data_sync
-    assert '"오프라인 패키지 가져오기…"' in data_sync
-    assert '"GitHub Release"' in data_sync and '정적 API' in data_sync
+    assert '"프로그램 데이터 업데이트"' in data_sync
+    assert '"오프라인 ZIP 가져오기…"' in data_sync
+    assert '"기본 다운로드 주소"' in data_sync
+    assert '"보조 다운로드 주소"' in data_sync
     assert 'self.tabs.addTab(manual_tab, "수동으로 입력")' in data_sync
     assert 'manual_tabs.addTab(self.manual_entry, "직접 입력")' in data_sync
     assert 'manual_tabs.addTab(self.ocr_entry, "리몰딩 OCR")' in data_sync

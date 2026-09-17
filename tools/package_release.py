@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections import Counter
 import io
 import os
 import hashlib
@@ -341,7 +342,7 @@ def audit(expected_version: str) -> dict[str, object]:
         failures.append(f"direct durable file writes outside atomic_io: {direct_durable_writes}")
 
     primary_page_layout_violations = []
-    primary_pages = ("dashboard", "inventory", "formation", "remolding_optimizer", "tactics", "data_sync")
+    primary_pages = ("dashboard", "inventory", "formation", "remolding_optimizer", "cooking", "affinity", "tactics", "data_sync")
     for name in primary_pages:
         path = ROOT / f"src/gfl2tool/qtui/pages/{name}.py"
         if not path.is_file():
@@ -444,6 +445,12 @@ def audit(expected_version: str) -> dict[str, object]:
     # active helper will never be removed merely because this audit guesses.
     source_paths = list((ROOT / "src/gfl2tool").rglob("*.py"))
     source_text = "\n".join(path.read_text(encoding="utf-8") for path in source_paths)
+    # Count identifier-like words once instead of rescanning the full ~1 MiB
+    # source corpus for every private helper. The previous repeated re.findall
+    # made release audits scale roughly O(helper_count × source_size). Keeping
+    # comments/strings in this count preserves the audit's deliberately
+    # conservative false-negative behavior while reducing it to one pass.
+    source_word_counts = Counter(re.findall(r"\b\w+\b", source_text))
     unused_private_definitions = []
     for path in source_paths:
         text = path.read_text(encoding="utf-8")
@@ -463,7 +470,7 @@ def audit(expected_version: str) -> dict[str, object]:
         for node in candidates:
             if not node.name.startswith("_") or node.name.startswith("__"):
                 continue
-            if len(re.findall(rf"\b{re.escape(node.name)}\b", source_text)) == 1:
+            if source_word_counts[node.name] == 1:
                 unused_private_definitions.append(
                     f"{path.relative_to(ROOT)}:{node.lineno}:{node.name}"
                 )

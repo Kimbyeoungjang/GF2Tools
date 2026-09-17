@@ -1,3 +1,4 @@
+from .affinity import AffinityPage
 from .backup import BackupPage
 from .data_sync import DataSyncPage
 from .cooking import CookingPage
@@ -10,6 +11,7 @@ from .settings import SettingsPage
 from .tactics import TacticsPage
 
 __all__ = [
+    "AffinityPage",
     "DashboardPage",
     "InventoryPage",
     "FormationPage",

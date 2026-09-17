@@ -34,6 +34,7 @@ from .data import OwnedDollCatalog, invalidate_presentation_caches
 from .images import PortraitLoader
 from .icons import nav_icon, nav_icon_size
 from .pages import (
+    AffinityPage,
     BackupPage,
     ChecklistPage,
     DataSyncPage,
@@ -64,6 +65,7 @@ class MainWindow(QMainWindow):
         ("formation", "제대 편성"),
         ("remolding_optimizer", "리몰딩 최적화"),
         ("cooking", "요리 계산기"),
+        ("affinity", "결합도 계산기"),
         ("tactics", "택틱 · 오버레이"),
         ("data_sync", "데이터 동기화"),
     ]
@@ -155,6 +157,7 @@ class MainWindow(QMainWindow):
             "formation": FormationPage(self.repo, self.catalog, self.portraits),
             "remolding_optimizer": RemoldingOptimizerPage(self.repo, self.catalog, self.portraits),
             "cooking": CookingPage(self.repo),
+            "affinity": AffinityPage(self.repo, self.catalog, self.portraits),
             "tactics": TacticsPage(self.repo, self.catalog, self.portraits),
             "data_sync": DataSyncPage(self.repo, self.catalog, self.portraits),
             "backup": BackupPage(self.repo, self.settings),
@@ -305,7 +308,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(
                     self,
                     "프로그램 업데이트",
-                    "프로그램 Release 주소가 아직 설정되지 않았습니다.\n설정 → 프로그램 업데이트에서 주소를 입력해 주세요.",
+                    "프로그램 업데이트 주소가 설정되지 않았습니다.\n설정 → 프로그램 업데이트에서 주소를 입력해 주세요.",
                 )
             if callable(on_done):
                 on_done()
@@ -335,17 +338,15 @@ class MainWindow(QMainWindow):
                 return
             release_notes = str(getattr(result, "release_notes", "") or "").strip()
             if len(release_notes) > 5000:
-                release_notes = release_notes[:5000].rstrip() + "\n… (Release 설명이 길어 일부만 표시합니다.)"
+                release_notes = release_notes[:5000].rstrip() + "\n… (일부만 표시)"
             notes_block = f"\n\n업데이트 내용\n{release_notes}" if release_notes else ""
             answer = QMessageBox.question(
                 self,
                 "GFL2 Tools 업데이트",
                 f"새 프로그램 버전이 있습니다.\n"
                 f"현재: v{result.current_version}\n"
-                f"최신: v{result.latest_version}\n"
-                f"Release: {result.tag or result.asset_name or result.latest_version}"
+                f"최신: v{result.latest_version}"
                 f"{notes_block}\n\n"
-                "다운로드한 ZIP의 source manifest와 SHA-256을 검증한 뒤 프로그램을 재시작해 자동 적용합니다.\n"
                 "지금 업데이트할까요?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
@@ -365,9 +366,9 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(
                     self,
                     "프로그램 업데이트",
-                    f"GFL2 Tools v{staged_update.version} 업데이트를 검증했습니다.\n"
-                    "이제 프로그램이 잠시 종료되고 업데이트가 적용됩니다.\n"
-                    "업데이트가 완료되면 자동으로 재시작되니, 다시 실행될 때까지 잠시 기다려 주세요.",
+                    f"GFL2 Tools v{staged_update.version} 업데이트 준비가 완료되었습니다.\n"
+                    "프로그램이 종료된 뒤 업데이트를 적용합니다.\n"
+                    "업데이트가 완료되면 자동으로 재시작합니다. 다시 실행될 때까지 잠시 기다려 주세요.",
                 )
                 self._update_background_activity("program-update", "프로그램 업데이트 · 적용 준비 완료")
                 self._app_update_checking = False
@@ -377,7 +378,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(
                     self,
                     "프로그램 업데이트 실패",
-                    "새 버전 다운로드 또는 검증에 실패했습니다. 현재 버전은 그대로 유지됩니다.\n\n" + str(message),
+                    "업데이트를 준비하지 못했습니다. 현재 버전은 그대로 유지됩니다.\n\n" + str(message),
                 )
                 self._clear_background_activity("program-update")
                 finish_startup()
@@ -413,17 +414,32 @@ class MainWindow(QMainWindow):
         if not state.configured:
             return
 
+        activity_owner = "program-data-update"
+
         def set_status(text: str) -> None:
             page = self.pages.get("data_sync")
             status = getattr(page, "program_data_status", None)
             if status is not None:
                 status.setText(text)
 
+        def show_activity(text: str) -> None:
+            if self._background_activity_owner == activity_owner:
+                self._update_background_activity(activity_owner, text)
+            else:
+                self._set_background_activity(activity_owner, text)
+
+        def finish_activity(text: str, *, delay_ms: int = 2800) -> None:
+            self._update_background_activity(activity_owner, text)
+            self._clear_background_activity(activity_owner, delay_ms=delay_ms)
+
         def install_completed(result) -> None:
             set_status(result.message)
             if result.changed:
                 self._shared_data_changed()
+                finish_activity("프로그램 데이터 · 업데이트 완료", delay_ms=3500)
                 QMessageBox.information(self, "프로그램 데이터 업데이트", result.message)
+            else:
+                finish_activity("프로그램 데이터 · 이미 최신 상태", delay_ms=2200)
 
         def install_failed(message: str) -> None:
             text = (
@@ -432,11 +448,13 @@ class MainWindow(QMainWindow):
                 + str(message)
             )
             set_status("자동 업데이트 실패 · 오프라인 패키지를 직접 가져와 주세요.")
+            finish_activity("프로그램 데이터 · 업데이트 실패", delay_ms=7000)
             QMessageBox.warning(self, "프로그램 데이터 업데이트 실패", text)
 
         def checked(result) -> None:
             set_status(result.message)
             if not result.reachable:
+                finish_activity("프로그램 데이터 · 확인 실패", delay_ms=6000)
                 QMessageBox.warning(
                     self,
                     "프로그램 데이터 확인 실패",
@@ -444,22 +462,26 @@ class MainWindow(QMainWindow):
                 )
                 return
             if not result.update_available:
+                finish_activity("프로그램 데이터 · 최신 데이터 확인 완료", delay_ms=2200)
                 return
+
+            show_activity("프로그램 데이터 · 새 데이터 발견 · 업데이트 확인 대기")
             answer = QMessageBox.question(
                 self,
                 "새 프로그램 데이터",
-                f"소녀전선2 데이터 버전이 올라갔습니다.\n"
-                f"현재: {result.current_game_version or '미설치'}\n"
-                f"최신: {result.latest_game_version or '버전 미상'}\n"
-                f"확인 경로: {result.provider}\n\n"
+                f"새 프로그램 데이터가 있습니다.\n"
+                f"현재: {self.remote_catalog.installed_display_version() or '미설치'}\n"
+                f"최신: {result.latest_game_version or '버전 미상'}\n\n"
                 "지금 업데이트할까요?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
             )
             if answer != QMessageBox.StandardButton.Yes:
-                set_status(f"업데이트 보류 · 현재 게임 데이터 {result.current_game_version or '미설치'}")
+                set_status(f"업데이트 보류 · 현재 데이터 {self.remote_catalog.installed_display_version() or '미설치'}")
+                finish_activity("프로그램 데이터 · 업데이트 보류", delay_ms=3000)
                 return
-            set_status("프로그램 데이터 업데이트 중… · GitHub Release 우선")
+            set_status("프로그램 데이터 업데이트 중…")
+            show_activity("프로그램 데이터 · 다운로드 및 설치 중…")
             run_worker(
                 QThreadPool.globalInstance(),
                 self.remote_catalog.sync_now,
@@ -470,6 +492,7 @@ class MainWindow(QMainWindow):
         def check_failed(message: str) -> None:
             install_failed(message)
 
+        show_activity("프로그램 데이터 · 업데이트 확인 중…")
         run_worker(
             QThreadPool.globalInstance(),
             self.remote_catalog.check_for_update,

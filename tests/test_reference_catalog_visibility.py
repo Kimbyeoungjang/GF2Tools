@@ -41,7 +41,8 @@ def test_inventory_ui_explains_owned_vs_basic_reference() -> None:
     assert "기본 인형 레퍼런스" in inventory
     assert "이 화면은 보유로 등록된 인형만 표시합니다" in inventory
     assert "보조 툴 사용자 데이터" in data_sync
-    assert "정적 API" in data_sync and "GitHub Release" in data_sync
+    assert "기본 다운로드 주소" in data_sync
+    assert "보조 다운로드 주소" in data_sync
 
 
 def test_bundled_program_remolding_catalog_matches_table_1151583() -> None:

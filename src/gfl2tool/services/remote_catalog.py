@@ -39,6 +39,7 @@ DEFAULT_REMOTE_API_CONFIG: dict[str, Any] = {
     "active_provider": "",
     "data_version": "",
     "game_version": "",
+    "github_release_tag": "",
 }
 
 
@@ -144,7 +145,7 @@ class RemoteCatalogBootstrap:
         message = (
             f"프로그램 데이터 {version} · 다운로드 주소 설정됨" if configured and version
             else "프로그램 데이터 다운로드 주소 설정됨" if configured
-            else "GitHub Release / 정적 API 주소 미설정"
+            else "프로그램 데이터 다운로드 주소가 설정되지 않았습니다."
         )
         return RemoteCatalogStartupResult(configured, self.config_path, self.cache_dir, message)
 
@@ -237,6 +238,75 @@ class RemoteCatalogBootstrap:
         width = max(len(latest_parts), len(current_parts))
         return latest_parts + (0,) * (width - len(latest_parts)) > current_parts + (0,) * (width - len(current_parts))
 
+    @staticmethod
+    def _data_version_from_asset_name(name: str) -> str:
+        """Extract a table build id without mistaking a semantic game version for it.
+
+        Release assets historically used names such as
+        ``gfl2-gf2tools-offline-table.1151583.zip``.  Newer release names can
+        instead be human-facing, for example ``gf2tools_table_2.0.3936v2.zip``.
+        Treating the first ``2`` in that semantic version as ``table.2`` makes
+        the update checker compare unrelated identities and can suppress a real
+        release revision.  Table build ids are long numeric exporter ids, so
+        only accept a sufficiently long value directly following ``table``.
+        """
+        match = re.search(
+            r"(?:^|[-_.])table[._-](\d{5,})(?=\D|$)",
+            str(name or ""),
+            flags=re.IGNORECASE,
+        )
+        return f"table.{match.group(1)}" if match else ""
+
+    @classmethod
+    def _catalog_update_available(
+        cls,
+        *,
+        current_game: str,
+        latest_game: str,
+        current_data: str = "",
+        latest_data: str = "",
+        installed_release_tag: str = "",
+        latest_release_tag: str = "",
+    ) -> bool:
+        """Return whether the remote catalog is a newer package identity.
+
+        A GitHub Release tag is the authoritative identity for release-only
+        revisions such as ``v2.0.3936v2``.  The package may intentionally keep
+        ``game_version=2.0.3936`` and the same table build while fixing or adding
+        exported data.  In that case the new Release must be offered once, then
+        the exact installed tag persisted by :meth:`_activate_site` prevents it
+        from being offered again on the next launch.
+        """
+        current_game = str(current_game or "").strip()
+        latest_game = str(latest_game or "").strip()
+        current_data = str(current_data or "").strip()
+        latest_data = str(latest_data or "").strip()
+        installed_release_tag = str(installed_release_tag or "").strip()
+        latest_release_tag = str(latest_release_tag or "").strip()
+
+        if latest_release_tag:
+            if installed_release_tag:
+                if installed_release_tag == latest_release_tag:
+                    return False
+                latest_tag_parts = cls._version_tuple(latest_release_tag)
+                installed_tag_parts = cls._version_tuple(installed_release_tag)
+                if latest_tag_parts and installed_tag_parts and latest_tag_parts != installed_tag_parts:
+                    return cls._version_is_newer(latest_release_tag, installed_release_tag)
+                # GitHub's /releases/latest endpoint already selected this as the
+                # current upstream Release.  A non-numeric/hotfix tag change is
+                # therefore a meaningful new package identity.
+                return True
+
+            # Older installs did not persist a release tag.  A suffix revision
+            # such as 2.0.3936v2 must still be offered even when the embedded
+            # game/table versions are unchanged.
+            if current_game and latest_game and cls._version_is_newer(latest_game, current_game):
+                return True
+
+        if current_data and latest_data:
+            return cls._version_is_newer(latest_data, current_data)
+        return cls._version_is_newer(latest_game, current_game)
+
     def _installed_version_info(self) -> dict[str, str]:
         payload: dict[str, Any] = {}
         local = self.data_root / "reference_data" / "program_version.json"
@@ -296,14 +366,15 @@ class RemoteCatalogBootstrap:
         return {
             "download_url": download_url,
             "game_version": game_version,
-            "data_version": "",
+            "data_version": self._data_version_from_asset_name(asset_name),
             "tag": tag,
             "asset_name": asset_name,
         }
 
     def _latest_static_info(self, base_url: str) -> dict[str, str]:
         root = str(base_url or "").strip().rstrip("/") + "/"
-        latest = json.loads(self._download(urljoin(root, "latest.json")).decode("utf-8"))
+        latest_raw = self._download(urljoin(root, "latest.json"))
+        latest = json.loads(latest_raw.decode("utf-8"))
         if not isinstance(latest, dict):
             raise ValueError("정적 API latest.json 형식이 올바르지 않습니다.")
         game_version = str(latest.get("game_version") or "").strip()
@@ -314,10 +385,38 @@ class RemoteCatalogBootstrap:
                 game = {}
             if isinstance(game, dict):
                 game_version = str(game.get("game_version") or "").strip()
+
+        manifest_sha256 = ""
+        try:
+            manifest_rel = _safe_relative(latest.get("manifest") or "api/v1/manifest.json")
+            manifest_raw = self._download(urljoin(root, manifest_rel))
+            manifest_sha256 = _sha256_bytes(manifest_raw)
+        except Exception:
+            # A mirror that only exposes latest.json remains usable.  The normal
+            # version comparison still works; we simply lose same-version
+            # fingerprint detection for that provider.
+            manifest_sha256 = ""
         return {
             "game_version": game_version,
             "data_version": str(latest.get("data_version") or "").strip(),
+            "manifest_sha256": manifest_sha256,
         }
+
+    def _installed_static_manifest_sha256(self) -> str:
+        path = self.site_dir / "api/v1/manifest.json"
+        try:
+            return _sha256_bytes(path.read_bytes()) if path.is_file() else ""
+        except OSError:
+            return ""
+
+    def installed_display_version(self) -> str:
+        """Return the concise version label users should see for installed data."""
+        config = self.load_config()
+        release_tag = str(config.get("github_release_tag") or "").strip()
+        if release_tag:
+            return release_tag.lstrip("vV")
+        current = self._installed_version_info()
+        return str(current.get("game_version") or current.get("data_version") or "").strip()
 
     def check_for_update(self) -> RemoteCatalogUpdateCheck:
         self.ensure_placeholder()
@@ -329,24 +428,48 @@ class RemoteCatalogBootstrap:
             try:
                 latest = self._latest_release(github)
                 latest_game = str(latest.get("game_version") or "").strip()
-                available = self._version_is_newer(latest_game, current["game_version"])
-                message = (
-                    f"새 게임 데이터 버전이 있습니다: {current['game_version'] or '미설치'} → {latest_game}"
-                    if available else f"최신 게임 데이터입니다: {current['game_version'] or latest_game or '버전 미상'}"
+                latest_data = str(latest.get("data_version") or "").strip()
+                config = self.load_config()
+                available = self._catalog_update_available(
+                    current_game=current["game_version"],
+                    latest_game=latest_game,
+                    current_data=current["data_version"],
+                    latest_data=latest_data,
+                    installed_release_tag=str(config.get("github_release_tag") or ""),
+                    latest_release_tag=str(latest.get("tag") or ""),
                 )
-                return RemoteCatalogUpdateCheck(True, True, available, message, "GitHub Release", current["game_version"], latest_game, current["data_version"], str(latest.get("data_version") or ""))
+                current_display = self.installed_display_version()
+                message = (
+                    f"새 프로그램 데이터가 있습니다: {current_display or '미설치'} → {latest_game or '버전 미상'}"
+                    if available else f"현재 데이터가 최신입니다: {current_display or latest_game or '버전 미상'}"
+                )
+                return RemoteCatalogUpdateCheck(True, True, available, message, "GitHub Release", current_display, latest_game, current["data_version"], latest_data)
             except Exception as exc:
                 errors.append(f"GitHub Release: {exc}")
         if pages:
             try:
                 latest = self._latest_static_info(pages)
                 latest_game = str(latest.get("game_version") or "").strip()
-                available = self._version_is_newer(latest_game, current["game_version"])
-                message = (
-                    f"새 게임 데이터 버전이 있습니다: {current['game_version'] or '미설치'} → {latest_game}"
-                    if available else f"최신 게임 데이터입니다: {current['game_version'] or latest_game or '버전 미상'}"
+                latest_data = str(latest.get("data_version") or "").strip()
+                available = self._catalog_update_available(
+                    current_game=current["game_version"],
+                    latest_game=latest_game,
+                    current_data=current["data_version"],
+                    latest_data=latest_data,
                 )
-                return RemoteCatalogUpdateCheck(True, True, available, message, "정적 API", current["game_version"], latest_game, current["data_version"], str(latest.get("data_version") or ""))
+                latest_manifest = str(latest.get("manifest_sha256") or "").strip()
+                installed_manifest = self._installed_static_manifest_sha256()
+                if not available and latest_manifest and latest_manifest != installed_manifest:
+                    # Static mirrors can receive a corrected export without a
+                    # game/table version bump.  Comparing the manifest content
+                    # gives that revision a stable one-shot identity as well.
+                    available = True
+                current_display = self.installed_display_version()
+                message = (
+                    f"새 프로그램 데이터가 있습니다: {current_display or '미설치'} → {latest_game or current_display or '버전 미상'}"
+                    if available else f"현재 데이터가 최신입니다: {current_display or latest_game or '버전 미상'}"
+                )
+                return RemoteCatalogUpdateCheck(True, True, available, message, "정적 API", current_display, latest_game, current["data_version"], latest_data)
             except Exception as exc:
                 errors.append(f"정적 API: {exc}")
         configured = bool(github or pages)
@@ -368,7 +491,11 @@ class RemoteCatalogBootstrap:
                     handle.write(payload)
                     temp_path = Path(handle.name)
                 try:
-                    result = self.install_offline_package(temp_path, provider=f"GitHub Release {release.get('tag') or ''}".strip())
+                    result = self.install_offline_package(
+                        temp_path,
+                        provider=f"GitHub Release {release.get('tag') or ''}".strip(),
+                        release_tag=str(release.get("tag") or ""),
+                    )
                 finally:
                     temp_path.unlink(missing_ok=True)
                 return result
@@ -380,10 +507,16 @@ class RemoteCatalogBootstrap:
             except Exception as exc:
                 errors.append(f"정적 API: {exc}")
         if not github and not pages:
-            return RemoteCatalogSyncResult(False, False, "GitHub Release / 정적 API 다운로드 주소가 아직 설정되지 않았습니다.")
+            return RemoteCatalogSyncResult(False, False, "프로그램 데이터 업데이트 주소가 설정되지 않았습니다.")
         return RemoteCatalogSyncResult(True, False, "자동 다운로드에 실패했습니다.\n" + "\n".join(errors))
 
-    def install_offline_package(self, package_path: str | Path, *, provider: str = "오프라인 패키지") -> RemoteCatalogSyncResult:
+    def install_offline_package(
+        self,
+        package_path: str | Path,
+        *,
+        provider: str = "오프라인 패키지",
+        release_tag: str = "",
+    ) -> RemoteCatalogSyncResult:
         package_path = Path(package_path)
         if not package_path.is_file():
             raise ValueError("오프라인 데이터 패키지를 찾을 수 없습니다.")
@@ -428,6 +561,7 @@ class RemoteCatalogBootstrap:
                     provider=provider,
                     data_version=str(package.get("data_version") or ""),
                     pages_base_url="",
+                    release_tag=release_tag,
                 )
 
     def _sync_pages(self, base_url: str) -> RemoteCatalogSyncResult:
@@ -444,8 +578,15 @@ class RemoteCatalogBootstrap:
             raise ValueError("latest.json과 manifest의 data_version이 일치하지 않습니다.")
 
         current = str(self.load_config().get("data_version") or "")
-        if current == data_version and (self.site_dir / "api/v1/dolls.json").is_file():
-            return RemoteCatalogSyncResult(True, False, f"최신 프로그램 데이터입니다: {data_version}", "정적 API", data_version)
+        remote_manifest_sha256 = _sha256_bytes(manifest_raw)
+        installed_manifest_sha256 = self._installed_static_manifest_sha256()
+        if (
+            current == data_version
+            and (self.site_dir / "api/v1/dolls.json").is_file()
+            and installed_manifest_sha256
+            and installed_manifest_sha256 == remote_manifest_sha256
+        ):
+            return RemoteCatalogSyncResult(True, False, "현재 데이터가 최신입니다.", "정적 API", data_version)
 
         bundles = manifest.get("bundles") if isinstance(manifest.get("bundles"), dict) else {}
         core = bundles.get("core_gzip") if isinstance(bundles, dict) else None
@@ -497,7 +638,15 @@ class RemoteCatalogBootstrap:
 
             return self._activate_site(staging, provider="정적 API", data_version=data_version, pages_base_url=root.rstrip("/"))
 
-    def _activate_site(self, staging: Path, *, provider: str, data_version: str, pages_base_url: str) -> RemoteCatalogSyncResult:
+    def _activate_site(
+        self,
+        staging: Path,
+        *,
+        provider: str,
+        data_version: str,
+        pages_base_url: str,
+        release_tag: str = "",
+    ) -> RemoteCatalogSyncResult:
         self._validate_core_site(staging)
         normalized = self._normalized_reference_payloads(staging)
         reference_dir = self.data_root / "reference_data"
@@ -528,6 +677,8 @@ class RemoteCatalogBootstrap:
         config["enabled"] = bool(self.github_release_url() or self.pages_base_url())
         config["active_provider"] = provider
         config["data_version"] = data_version
+        if str(release_tag or "").strip():
+            config["github_release_tag"] = str(release_tag).strip()
         version_payload = normalized.get("program_version.json") if isinstance(normalized, dict) else {}
         if isinstance(version_payload, dict):
             config["game_version"] = str(version_payload.get("game_version") or "")
@@ -536,8 +687,9 @@ class RemoteCatalogBootstrap:
             config["base_url"] = pages_base_url
         atomic_write_json(self.config_path, config, ensure_ascii=False, indent=2)
         game_version = str(config.get("game_version") or "")
-        version_text = f" · 게임 {game_version}" if game_version else ""
-        return RemoteCatalogSyncResult(True, True, f"프로그램 데이터 {data_version}{version_text} 설치 완료 · {provider}", provider, data_version, game_version)
+        display_version = str(release_tag or game_version or data_version).strip().lstrip("vV")
+        message = f"프로그램 데이터 {display_version} 설치 완료" if display_version else "프로그램 데이터 설치 완료"
+        return RemoteCatalogSyncResult(True, True, message, provider, data_version, game_version)
 
     @staticmethod
     def _read_site_json(site: Path, relative: str) -> dict[str, Any]:

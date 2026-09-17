@@ -58,7 +58,7 @@ class SettingsPage(DeferredRefreshPage):
     def _build_program_update_panel(self):
         panel, layout = section_panel(
             "프로그램 업데이트",
-            "GitHub Release의 최신 GFL2 Tools 버전을 확인합니다. 공식 Release 저장소가 기본값으로 설정되어 있습니다.",
+            "새 GFL2 Tools 버전을 확인하고 업데이트합니다.",
         )
         form = QFormLayout()
         form.setHorizontalSpacing(18)
@@ -67,9 +67,9 @@ class SettingsPage(DeferredRefreshPage):
         self.program_update_url = QLineEdit()
         self.program_update_url.setPlaceholderText(AppSettings.DEFAULT_PROGRAM_UPDATE_RELEASE_URL)
         self.program_update_url.setClearButtonEnabled(True)
-        form.addRow("Release 주소", self.program_update_url)
+        form.addRow("업데이트 주소", self.program_update_url)
 
-        self.program_update_auto = QCheckBox("프로그램 시작 시 최신 Release 확인")
+        self.program_update_auto = QCheckBox("프로그램 시작 시 업데이트 확인")
         form.addRow("자동 확인", self.program_update_auto)
         layout.addLayout(form)
 

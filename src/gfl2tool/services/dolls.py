@@ -19,6 +19,62 @@ def _norm(value: str | None) -> str:
 _LINKED_OWNERSHIP_GROUPS: tuple[tuple[int, ...], ...] = (
     (1008, 1075),  # 네메시스 / 네메시스·연광
 )
+_LINKED_OWNERSHIP_BY_ID = {
+    doll_id: group
+    for group in _LINKED_OWNERSHIP_GROUPS
+    for doll_id in group
+}
+
+
+def _mirror_linked_owned_doll_row(
+    source: dict[str, Any],
+    target_doll_id: int,
+    *,
+    source_doll_id: int,
+) -> dict[str, Any]:
+    mirrored = dict(source)
+    target_doll_id = int(target_doll_id)
+    mirrored["doll_id"] = target_doll_id
+    program = reference.program_dolls()
+    mirrored["name"] = str(
+        (program.get(target_doll_id) or {}).get("name_ko")
+        or reference.bundled_dolls().get(target_doll_id)
+        or f"인형 {target_doll_id}"
+    )
+    # A stored illustration path belongs to the source Doll. Clearing it lets
+    # the normal REST-asset resolver select the target form's image.
+    mirrored["illustration_path"] = None
+    mirrored["_ownership_source_doll_id"] = int(source_doll_id)
+    mirrored["_linked_ownership"] = True
+    return mirrored
+
+
+def resolve_linked_owned_doll_row(
+    rows: list[dict[str, Any]],
+    doll_id: int,
+) -> dict[str, Any] | None:
+    """Resolve direct or linked-form ownership without mutating stored rows."""
+    target = int(doll_id)
+    actual = {
+        int(row.get("doll_id") or 0): dict(row)
+        for row in rows
+        if int(row.get("doll_id") or 0) > 0
+    }
+    direct = actual.get(target)
+    if direct is not None:
+        return direct
+
+    group = _LINKED_OWNERSHIP_BY_ID.get(target)
+    if not group:
+        return None
+    source_id = next((candidate for candidate in group if candidate in actual), None)
+    if source_id is None:
+        return None
+    return _mirror_linked_owned_doll_row(
+        actual[source_id],
+        target,
+        source_doll_id=source_id,
+    )
 
 
 def expand_linked_owned_doll_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -36,29 +92,20 @@ def expand_linked_owned_doll_rows(rows: list[dict[str, Any]]) -> list[dict[str, 
         if int(row.get("doll_id") or 0) > 0
     }
     expanded = [dict(row) for row in rows]
-    program = reference.program_dolls()
     for group in _LINKED_OWNERSHIP_GROUPS:
-        owned = [did for did in group if did in actual]
-        if not owned:
+        source_id = next((did for did in group if did in actual), None)
+        if source_id is None:
             continue
-        source_id = owned[0]
-        source = actual[source_id]
         for did in group:
             if did in actual:
                 continue
-            mirrored = dict(source)
-            mirrored["doll_id"] = int(did)
-            mirrored["name"] = str(
-                (program.get(int(did)) or {}).get("name_ko")
-                or reference.bundled_dolls().get(int(did))
-                or f"인형 {did}"
+            expanded.append(
+                _mirror_linked_owned_doll_row(
+                    actual[source_id],
+                    did,
+                    source_doll_id=source_id,
+                )
             )
-            # A stored illustration path belongs to the source Doll.  Clearing it
-            # lets the normal REST-asset resolver select the target form's image.
-            mirrored["illustration_path"] = None
-            mirrored["_ownership_source_doll_id"] = int(source_id)
-            mirrored["_linked_ownership"] = True
-            expanded.append(mirrored)
     return expanded
 
 

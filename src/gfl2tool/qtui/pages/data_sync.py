@@ -59,7 +59,7 @@ class DataSyncPage(DeferredRefreshPage):
         root = page_layout(
             self,
             "데이터 동기화",
-            "사용자 데이터는 보조 툴 ZIP/기존 백업/수동 입력으로 관리하고, 프로그램 기본 데이터는 GitHub Release → GitHub raw 정적 API → 오프라인 패키지 순으로 설치합니다.",
+            "사용자 데이터와 프로그램 데이터를 가져오거나 직접 입력합니다.",
         )
         self.tabs = QTabWidget()
 
@@ -92,7 +92,7 @@ class DataSyncPage(DeferredRefreshPage):
     def _build_user_bundle_panel(self):
         panel, layout = section_panel(
             "보조 툴 사용자 데이터",
-            "gfl2_user_csv_bundle.zip처럼 manifest.json의 schema_id가 gfl2-user-csv-backup인 ZIP만 가져옵니다.",
+            "보조 도구에서 내보낸 사용자 데이터 ZIP을 가져옵니다.",
         )
         row = QHBoxLayout()
         button = QPushButton("사용자 CSV 묶음 가져오기…")
@@ -101,7 +101,7 @@ class DataSyncPage(DeferredRefreshPage):
         row.addWidget(button)
         row.addStretch(1)
         layout.addLayout(row)
-        note = QLabel("보유 인형 · 리몰딩 · 게임 제대 · 장비/키 · 무기 데이터를 한 번에 교체합니다. 개별 CSV 가져오기는 제공하지 않습니다.")
+        note = QLabel("보유 인형 · 리몰딩 · 게임 제대 · 장비/키 · 무기 데이터를 한 번에 가져옵니다.")
         note.setObjectName("Muted")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -127,41 +127,40 @@ class DataSyncPage(DeferredRefreshPage):
     def _build_rest_panel(self):
         panel, layout = section_panel(
             "프로그램 기본 데이터",
-            "자동 다운로드는 GitHub Release를 먼저 사용하고 실패하면 GitHub raw/Pages 호환 정적 API로 전환합니다. "
-            "둘 다 사용할 수 없을 때는 동일 형식의 오프라인 ZIP을 직접 가져올 수 있습니다.",
+            "기본 데이터를 업데이트하거나 오프라인 ZIP으로 설치합니다.",
         )
         github_row = QHBoxLayout()
-        github_row.addWidget(QLabel("GitHub Release"))
+        github_row.addWidget(QLabel("기본 다운로드 주소"))
         self.github_release_url = QLineEdit()
-        self.github_release_url.setPlaceholderText("GitHub 저장소의 /releases 주소 또는 직접 ZIP 주소")
+        self.github_release_url.setPlaceholderText("업데이트를 확인할 주소")
         self.github_release_url.setClearButtonEnabled(True)
         self.github_release_url.editingFinished.connect(self._save_program_data_urls)
         github_row.addWidget(self.github_release_url, 1)
         layout.addLayout(github_row)
 
         pages_row = QHBoxLayout()
-        pages_row.addWidget(QLabel("정적 API (raw / Pages)"))
+        pages_row.addWidget(QLabel("보조 다운로드 주소"))
         self.pages_url = QLineEdit()
-        self.pages_url.setPlaceholderText("exported.zip 구조를 그대로 제공하는 GitHub raw 또는 Pages 루트")
+        self.pages_url.setPlaceholderText("기본 주소를 사용할 수 없을 때 사용할 주소")
         self.pages_url.setClearButtonEnabled(True)
         self.pages_url.editingFinished.connect(self._save_program_data_urls)
         pages_row.addWidget(self.pages_url, 1)
         layout.addLayout(pages_row)
 
         row = QHBoxLayout()
-        self.program_sync_btn = BusyButton("프로그램 데이터 자동 다운로드")
+        self.program_sync_btn = BusyButton("프로그램 데이터 업데이트")
         self.program_sync_btn.setObjectName("AccentButton")
-        self.program_sync_btn.setToolTip("1순위 GitHub Release → 실패 시 2순위 GitHub raw/Pages 정적 API로 동기화합니다.")
+        self.program_sync_btn.setToolTip("최신 프로그램 데이터를 확인하고 설치합니다.")
         self.program_sync_btn.clicked.connect(self._sync_program_catalog)
-        self.offline_import_btn = BusyButton("오프라인 패키지 가져오기…")
-        self.offline_import_btn.setToolTip("gfl2-gf2tools-offline-table.*.zip 형식의 수동 배포 파일을 설치합니다.")
+        self.offline_import_btn = BusyButton("오프라인 ZIP 가져오기…")
+        self.offline_import_btn.setToolTip("미리 받은 프로그램 데이터 ZIP을 설치합니다.")
         self.offline_import_btn.clicked.connect(self._import_offline_program_package)
         row.addWidget(self.program_sync_btn)
         row.addWidget(self.offline_import_btn)
         row.addStretch(1)
         layout.addLayout(row)
 
-        self.program_data_status = QLabel("다운로드 주소 미설정 · 오프라인 패키지는 언제든 직접 가져올 수 있습니다.")
+        self.program_data_status = QLabel("현재 데이터: 확인 중")
         self.program_data_status.setObjectName("Muted")
         self.program_data_status.setWordWrap(True)
         layout.addWidget(self.program_data_status)
@@ -175,18 +174,13 @@ class DataSyncPage(DeferredRefreshPage):
         self.pages_url.setText(self.remote_catalog.pages_base_url())
         self.github_release_url.blockSignals(False)
         self.pages_url.blockSignals(False)
-        config = self.remote_catalog.load_config()
-        provider = str(config.get("active_provider") or "").strip()
-        version = str(config.get("data_version") or "").strip()
-        game_version = str(config.get("game_version") or "").strip()
-        if provider or version or game_version:
-            self.program_data_status.setText(
-                f"현재 게임 데이터: {game_version or '버전 미상'} · {version or '데이터 버전 미상'} · {provider or '설치 경로 미상'}"
-            )
+        current = self.remote_catalog.installed_display_version()
+        if current:
+            self.program_data_status.setText(f"현재 데이터: {current}")
+        elif state.configured:
+            self.program_data_status.setText("현재 데이터: 미설치")
         else:
-            self.program_data_status.setText(
-                state.message + " · 오프라인 패키지는 언제든 직접 가져올 수 있습니다."
-            )
+            self.program_data_status.setText("프로그램 데이터 다운로드 주소가 설정되지 않았습니다.")
 
     def on_deactivated(self) -> None:
         self.ocr_entry.stop_continuous()
@@ -202,13 +196,9 @@ class DataSyncPage(DeferredRefreshPage):
         self.github_release_url.setText(github)
         self.pages_url.setText(pages)
         if github or pages:
-            self.program_data_status.setText(
-                "자동 다운로드 주소 저장됨 · GitHub Release를 우선하고 실패하면 정적 API를 사용합니다."
-            )
+            self.program_data_status.setText("다운로드 주소를 저장했습니다.")
         else:
-            self.program_data_status.setText(
-                "다운로드 주소 미설정 · 오프라인 패키지는 언제든 직접 가져올 수 있습니다."
-            )
+            self.program_data_status.setText("프로그램 데이터 다운로드 주소가 설정되지 않았습니다.")
         return True
 
     def _changed(self) -> None:
