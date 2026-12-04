@@ -218,7 +218,7 @@ def parse_index(raw):
         identity, sha = entry['reference_sha256'], entry['sha256']
         if (entry['schema'] != SCHEMA or type(entry['account_contract']) is not int or entry['account_contract'] != 35
                 or not all(isinstance(x, str) and re.fullmatch('[0-9a-f]{64}', x) for x in (identity, sha))
-                or entry['file'] != f'gf2-reference-{identity}.zip'
+                or entry['file'] not in ('pack.zip', f'gf2-reference-{identity}.zip')
                 or type(entry['bytes']) is not int or not 0 < entry['bytes'] <= MAX_PACK):
             raise ValueError('invalid reference index fields')
         return entry

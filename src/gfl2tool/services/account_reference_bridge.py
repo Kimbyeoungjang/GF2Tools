@@ -72,11 +72,26 @@ def backup_reference(path):
     return ref['sha256'], _sha(raw)
 
 
+def _io_path(path):
+    """Use extended absolute Win32 paths independently of LongPathsEnabled."""
+    path = Path(path)
+    if os.name != 'nt':
+        return path
+    value = os.path.abspath(path)
+    if value.startswith('\\\\?\\'):
+        return Path(value)
+    if value.startswith('\\\\'):
+        return Path('\\\\?\\UNC\\' + value[2:])
+    return Path('\\\\?\\' + value)
+
+
 def _store(root, index_raw, pack):
     entry = parse_index(index_raw)
     if len(pack) != entry['bytes'] or _sha(pack) != entry['sha256']:
         raise ValueError('reference archive mismatch')
-    parent = Path(root) / 'v2'
+    entry = {**entry, 'file': 'pack.zip'}
+    index_raw = (json.dumps(entry, sort_keys=True, indent=2) + '\n').encode('utf-8')
+    parent = _io_path(root) / 'v3'
     parent.mkdir(parents=True, exist_ok=True)
     target = parent / entry['sha256']
     if target.exists():
@@ -102,6 +117,34 @@ def _store(root, index_raw, pack):
         if load_index(index).sha256 != entry['reference_sha256'] or index.read_bytes() != index_raw:
             raise ValueError('reference cache mismatch')
         return index
+
+
+def _reference_base(manifest, identity):
+    """Resolve an exact content identity from the compact manifest or legacy layout."""
+    paths = manifest.get('exporter_reference_packs')
+    if paths is None:
+        return 'exporter-reference/' + identity + '/'
+    if not isinstance(paths, dict):
+        raise ValueError('invalid reference archive path map')
+    relative = paths.get(identity)
+    if relative is None:
+        raise ReferenceUnavailable('matching reference absent from archive')
+    if not isinstance(relative, str) or not re.fullmatch(r'exporter-reference/table/(?:[0-9]{1,16}|history)/[0-9a-f]{16}/', relative):
+        raise ValueError('invalid compact reference path')
+    return relative
+
+
+def _check_reference_base(manifest, identity, entry, relative):
+    if entry['reference_sha256'] != identity:
+        raise ValueError('reference index identity mismatch')
+    if manifest.get('exporter_reference_packs') is not None:
+        if entry['file'] != 'pack.zip' or relative.split('/')[-2] != entry['sha256'][:16]:
+            raise ValueError('compact reference digest mismatch')
+        latest = manifest.get('exporter_reference') or {}
+        if latest.get('status') == 'approved' and latest.get('reference_sha256') == identity:
+            expected = f"exporter-reference/table/{manifest['source_table_version']}/{entry['sha256'][:16]}/"
+            if relative != expected or latest.get('compact_path') != relative:
+                raise ValueError('compact reference approval path mismatch')
 
 
 def install_from_offline_package(package, root, identity):
@@ -138,13 +181,13 @@ def install_from_offline_package(package, root, identity):
             raise ValueError('package version mismatch')
         if manifest.get('exporter_reference_archive') != 'exporter-reference/':
             raise ReferenceUnavailable('reference archive absent')
-        base = PREFIX + identity + '/'
+        relative = _reference_base(manifest, identity)
+        base = 'api/v1/' + relative
         if base + 'reference_data.json' not in files:
             raise ReferenceUnavailable('matching reference absent from offline package')
         index_raw = checked(base + 'reference_data.json', 8192)
         entry = parse_index(index_raw)
-        if entry['reference_sha256'] != identity:
-            raise ValueError('reference index identity mismatch')
+        _check_reference_base(manifest, identity, entry, relative)
         latest = manifest.get('exporter_reference', {})
         if latest.get('reference_sha256') == identity:
             approval = _json(checked(PREFIX + 'approval.json'))
@@ -171,8 +214,8 @@ def _resolve_reference_snapshot(identity, root, *, trusted_package=None, bundled
         raise ValueError('invalid reference identity')
     if identity == BASELINE_SHA256:
         return None, baseline()
-    root = Path(root)
-    for index in sorted((root / 'v2').glob('*/reference_data.json')):
+    root = _io_path(root)
+    for index in sorted((root / 'v3').glob('*/reference_data.json')):
         try:
             with index.open('rb') as stream:
                 entry = parse_index(stream.read(8193))
@@ -191,7 +234,7 @@ def _resolve_reference_snapshot(identity, root, *, trusted_package=None, bundled
             value = ('\\\\?\\UNC\\' + value[2:] if value.startswith('\\\\')
                      else '\\\\?\\' + value)
         legacy_root = Path(value)
-    for index in sorted((legacy_root / identity).glob('*/reference_data.json')):
+    for index in sorted((legacy_root / 'v2').glob('*/reference_data.json')) + sorted((legacy_root / identity).glob('*/reference_data.json')):
         try:
             with index.open('rb') as stream:
                 raw = stream.read(8193)
@@ -343,7 +386,7 @@ def stage_reference_archive(site, cache):
     a current pointer additionally requires matching approval metadata.
     Cache additions are non-destructive; they do not select an active snapshot.
     """
-    api = Path(site) / 'api/v1'
+    api = _io_path(site) / 'api/v1'
     manifest = _json((api / 'manifest.json').read_bytes())
     latest = manifest.get('exporter_reference') or {}
     if not isinstance(latest, dict):
@@ -367,18 +410,22 @@ def stage_reference_archive(site, cache):
                 or approval.get('source_table_version') != manifest['source_table_version']
                 or approval.get('reference_input') != manifest.get('reference_input')
                 or pointer['reference_sha256'] != identity
-                or parse_index((archive / identity / 'reference_data.json').read_bytes()) != pointer):
+                or parse_index((api / _reference_base(manifest, identity) / 'reference_data.json').read_bytes()) != pointer):
             raise ValueError('reference approval mismatch')
     elif (archive / 'latest.json').exists() or (archive / 'approval.json').exists():
         # Older approved pointers can remain in API generated with newer Table.
         # Preserve exact archives, do not treat pointer as a current approval.
         pass
     count = 0
-    for index in sorted(archive.glob('*/reference_data.json')):
+    paths = manifest.get('exporter_reference_packs')
+    indices = sorted(archive.glob('*/reference_data.json')) if paths is None else sorted(archive.glob('table/*/*/reference_data.json'))
+    for index in indices:
         raw = index.read_bytes()
         entry = parse_index(raw)
-        if index.parent.name != entry['reference_sha256']:
+        relative = index.parent.relative_to(api).as_posix() + '/'
+        if relative != _reference_base(manifest, entry['reference_sha256']):
             raise ValueError('reference directory mismatch')
+        _check_reference_base(manifest, entry['reference_sha256'], entry, relative)
         pack_path = index.parent / entry['file']
         if pack_path.stat().st_size > 16 * 1024 * 1024:
             raise ValueError('reference archive too large')

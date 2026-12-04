@@ -82,6 +82,19 @@ class RemoteCatalogUpdateCheck:
     latest_data_version: str = ""
 
 
+def _compact_reference_path(manifest, entry):
+    compact = manifest['exporter_reference'].get('compact_path')
+    if compact is None:
+        return None
+    table = manifest.get('source_table_version')
+    if not isinstance(table, str) or not re.fullmatch(r'[0-9]{1,16}', table):
+        raise ValueError('invalid compact table version')
+    expected = f'exporter-reference/table/{table}/{entry["sha256"][:16]}/'
+    if compact != expected:
+        raise ValueError('invalid compact archive path')
+    return expected
+
+
 def _sha256_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
@@ -172,7 +185,8 @@ class RemoteCatalogBootstrap:
     def __init__(self, data_root: str | Path):
         self.data_root = Path(data_root)
         self.config_path = self.data_root / REMOTE_CONFIG_NAME
-        self.cache_dir = self.data_root / REMOTE_CACHE_DIR
+        from .account_reference_bridge import _io_path
+        self.cache_dir = _io_path(self.data_root / REMOTE_CACHE_DIR)
         self.site_dir = self.cache_dir / ACTIVE_SITE_DIR
 
     @exclusive_data_operation("self", attribute="data_root")
@@ -491,7 +505,8 @@ class RemoteCatalogBootstrap:
                     raise ValueError(f"패키지 SHA-256 검증에 실패했습니다: {rel}")
 
             with tempfile.TemporaryDirectory(prefix="gfl2-program-data-") as temp:
-                staging = Path(temp) / "site"
+                from .account_reference_bridge import _io_path
+                staging = _io_path(Path(temp) / "site")
                 staging.mkdir(parents=True)
                 for entry in files:
                     rel = _safe_relative(entry.get("path"))
@@ -560,7 +575,8 @@ class RemoteCatalogBootstrap:
             raise ValueError("core-data datasets가 없습니다.")
 
         with tempfile.TemporaryDirectory(prefix="gfl2-pages-data-") as temp:
-            staging = Path(temp) / "site"
+            from .account_reference_bridge import _io_path
+            staging = _io_path(Path(temp) / "site")
             api = staging / "api/v1"
             api.mkdir(parents=True)
             atomic_write_bytes(staging / "latest.json", latest_raw, durable=False)
@@ -617,16 +633,26 @@ class RemoteCatalogBootstrap:
                         raise ValueError('compatibility dataset digest mismatch')
                     atomic_write_bytes(api / relative, raw, durable=False)
                 prefix = 'exporter-reference/'
-                for name in ('latest.json', 'approval.json', identity + '/reference_data.json'):
+                from .account_reference_bridge import _reference_base, _check_reference_base
+                base = _reference_base(manifest, identity)
+                for relative in (prefix + 'latest.json', prefix + 'approval.json', base + 'reference_data.json'):
                     _checkpoint("계정 참조 자료 · 승인 정보 확인 중")
-                    relative = prefix + name
                     raw = self._download(urljoin(root, 'api/v1/' + relative))
                     if len(raw) > MAX_META:
                         raise ValueError('reference metadata too large')
                     atomic_write_bytes(api / relative, raw, durable=False)
-                entry = parse_index((api / prefix / identity / 'reference_data.json').read_bytes())
-                relative = prefix + identity + '/' + entry['file']
-                raw = self._download(urljoin(root, 'api/v1/' + relative))
+                entry = parse_index((api / base / 'reference_data.json').read_bytes())
+                _check_reference_base(manifest, identity, entry, base)
+                relative = base + entry['file']
+                download_relative = relative
+                compact = _compact_reference_path(manifest, entry)
+                if compact is not None and compact != base:
+                    alias_raw = self._download(urljoin(root, 'api/v1/' + compact + 'reference_data.json'))
+                    alias = parse_index(alias_raw)
+                    if alias != {**entry, 'file': 'pack.zip'}:
+                        raise ValueError('compact reference index mismatch')
+                    download_relative = compact + 'pack.zip'
+                raw = self._download(urljoin(root, 'api/v1/' + download_relative))
                 if len(raw) > MAX_PACK:
                     raise ValueError('reference pack too large')
                 atomic_write_bytes(api / relative, raw, durable=False)

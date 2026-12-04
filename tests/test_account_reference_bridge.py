@@ -125,11 +125,11 @@ def test_compact_cache_and_legacy_migration(tmp_path):
     (old / source.name).write_bytes(raw)
     (old / entry['file']).write_bytes(pack)
     index = resolve_reference(entry['reference_sha256'], root)
-    assert index == root / 'v2' / entry['sha256'] / source.name
-    assert index.read_bytes() == raw and old.is_dir()
+    assert index == root / 'v3' / entry['sha256'] / source.name
+    assert parse_index(index.read_bytes()) == {**entry, 'file': 'pack.zip'} and old.is_dir()
     assert load_index(index).sha256 == entry['reference_sha256']
     assert _store(root, raw, pack) == index
-    assert len(str(index.parent / entry['file'])) == len(str(old / entry['file'])) - 62
+    assert len(str(index.parent / 'pack.zip')) < len(str(old / entry['file'])) - 130
     from pathlib import PureWindowsPath
     windows_root = PureWindowsPath(r'D:\gfl\GF2Tools-v2.0.0-win64\data\reference_data\account_packs')
     assert len(str(windows_root / 'v2' / entry['sha256'] / entry['file'])) < 259
@@ -143,8 +143,23 @@ def test_compact_cache_rejects_tampering(tmp_path):
     raw = source.read_bytes(); entry = parse_index(raw)
     pack = (source.parent / entry['file']).read_bytes()
     index = _store(tmp_path, raw, pack)
-    (index.parent / entry['file']).write_bytes(b'corrupt')
+    (index.parent / 'pack.zip').write_bytes(b'corrupt')
     with pytest.raises(ValueError):
         _store(tmp_path, raw, pack)
     with pytest.raises(ReferenceUnavailable):
         resolve_reference(entry['reference_sha256'], tmp_path)
+
+
+def test_compact_api_path_is_bound_to_table_and_zip_digest():
+    import pytest
+    from gfl2tool.services.remote_catalog import _compact_reference_path
+    entry = {'sha256': 'a' * 64}
+    manifest = {'source_table_version': '1216453', 'exporter_reference': {}}
+    assert _compact_reference_path(manifest, entry) is None
+    path = 'exporter-reference/table/1216453/' + 'a' * 16 + '/'
+    manifest['exporter_reference']['compact_path'] = path
+    assert _compact_reference_path(manifest, entry) == path
+    for invalid in ('../pack.zip', path.replace('1216453', '123'), path.replace('a'*16, 'b'*16)):
+        manifest['exporter_reference']['compact_path'] = invalid
+        with pytest.raises(ValueError):
+            _compact_reference_path(manifest, entry)
