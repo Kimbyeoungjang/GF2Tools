@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import tempfile
 import zipfile
@@ -75,7 +76,7 @@ def _store(root, index_raw, pack):
     entry = parse_index(index_raw)
     if len(pack) != entry['bytes'] or _sha(pack) != entry['sha256']:
         raise ValueError('reference archive mismatch')
-    parent = Path(root) / entry['reference_sha256']
+    parent = Path(root) / 'v2'
     parent.mkdir(parents=True, exist_ok=True)
     target = parent / entry['sha256']
     if target.exists():
@@ -83,8 +84,8 @@ def _store(root, index_raw, pack):
         if load_index(index).sha256 != entry['reference_sha256'] or index.read_bytes() != index_raw:
             raise ValueError('existing reference cache mismatch')
         return index
-    with tempfile.TemporaryDirectory(prefix='.staging-', dir=parent) as tmp:
-        stage = Path(tmp) / 'pack'
+    with tempfile.TemporaryDirectory(prefix='.s-', dir=parent) as tmp:
+        stage = Path(tmp) / 'p'
         stage.mkdir()
         index = stage / 'reference_data.json'
         atomic_write_bytes(index, index_raw)
@@ -170,13 +171,45 @@ def _resolve_reference_snapshot(identity, root, *, trusted_package=None, bundled
         raise ValueError('invalid reference identity')
     if identity == BASELINE_SHA256:
         return None, baseline()
-    for index in sorted((Path(root) / identity).glob('*/reference_data.json')):
+    root = Path(root)
+    for index in sorted((root / 'v2').glob('*/reference_data.json')):
         try:
+            with index.open('rb') as stream:
+                entry = parse_index(stream.read(8193))
+            if entry['reference_sha256'] != identity or entry['sha256'] != index.parent.name:
+                continue
             snapshot = load_index(index)
-            if snapshot.sha256 == identity:
-                return index, snapshot
+            return index, snapshot
         except (OSError, ValueError):
             continue
+    # Legacy paths can exceed MAX_PATH even when the new cache fits. Use the
+    # extended Windows syntax for the migration read, not for publisher names.
+    legacy_root = root.absolute()
+    if os.name == 'nt':
+        value = str(legacy_root)
+        if not value.startswith('\\\\?\\'):
+            value = ('\\\\?\\UNC\\' + value[2:] if value.startswith('\\\\')
+                     else '\\\\?\\' + value)
+        legacy_root = Path(value)
+    for index in sorted((legacy_root / identity).glob('*/reference_data.json')):
+        try:
+            with index.open('rb') as stream:
+                raw = stream.read(8193)
+            entry = parse_index(raw)
+            if entry['reference_sha256'] != identity or entry['sha256'] != index.parent.name:
+                continue
+            snapshot = load_index(index)
+            with (index.parent / entry['file']).open('rb') as stream:
+                pack = stream.read(16 * 1024 * 1024 + 1)
+        except (OSError, ValueError):
+            continue
+        # Leave the old cache intact; migration never changes active data.
+        try:
+            migrated = _store(root, raw, pack)
+            return migrated, load_index(migrated)
+        except (OSError, ValueError):
+            # A read-only old installation can still use its verified snapshot.
+            return index, snapshot
     if bundled_index is not None:
         index = Path(bundled_index)
         snapshot = load_index(index)

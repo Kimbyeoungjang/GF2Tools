@@ -21,7 +21,7 @@ def test_atomic_text_writer_preserves_existing_destination_on_failure(tmp_path):
             raise RuntimeError("simulated disk/write pipeline failure")
 
     assert target.read_text(encoding="utf-8") == "known-good"
-    assert list(tmp_path.glob(f".{target.name}.*.tmp")) == []
+    assert list(tmp_path.glob(".tmp-*.tmp")) == []
 
 
 def test_atomic_json_replaces_complete_document_and_leaves_no_temp(tmp_path):
@@ -29,7 +29,7 @@ def test_atomic_json_replaces_complete_document_and_leaves_no_temp(tmp_path):
     target.write_text('{"old": true}', encoding="utf-8")
     atomic_write_json(target, {"한글": [1, 2, 3]}, ensure_ascii=False, indent=2)
     assert json.loads(target.read_text(encoding="utf-8")) == {"한글": [1, 2, 3]}
-    assert list(tmp_path.glob(f".{target.name}.*.tmp")) == []
+    assert list(tmp_path.glob(".tmp-*.tmp")) == []
 
 
 

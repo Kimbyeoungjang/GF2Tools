@@ -239,6 +239,21 @@ def build(output: Path, *, skip_tests: bool = False) -> dict[str, str]:
     asset_args = [arg for name in asset_roots for arg in
                   ("--add-data", f"{assets / name}{os.pathsep}{name}")]
     version_file = _version_file(version, work / "version_info.txt")
+    manifest = work / "long-path.manifest"
+    manifest.write_text('''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="GF2Tools" version="1.0.0.0" processorArchitecture="*"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>
+    <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+  </requestedPrivileges></security></trustInfo>
+  <dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application>
+    <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+  </application></compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>
+    <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+  </windowsSettings></application>
+</assembly>''', encoding="utf-8")
     main_dist = work / "main-dist"
     main_work = work / "main-work"
     _pyinstaller(
@@ -250,6 +265,7 @@ def build(output: Path, *, skip_tests: bool = False) -> dict[str, str]:
         "--workpath", str(main_work),
         "--specpath", str(work / "spec"),
         "--version-file", str(version_file),
+        "--manifest", str(manifest),
         "--collect-submodules", "PySide6",
         "--collect-submodules", "ortools",
         "--collect-binaries", "ortools",
@@ -265,6 +281,7 @@ def build(output: Path, *, skip_tests: bool = False) -> dict[str, str]:
     _pyinstaller(
         "--noconfirm", "--clean", "--windowed", "--onefile",
         "--name", "GF2ToolsUpdater",
+        "--manifest", str(manifest),
         "--distpath", str(updater_dist),
         "--workpath", str(work / "updater-work"),
         "--specpath", str(work / "updater-spec"),

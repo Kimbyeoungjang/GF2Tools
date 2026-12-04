@@ -39,7 +39,7 @@ def _fsync_parent(path: Path) -> None:
 def _atomic_writer(target: Path, mode: str, *, durable: bool, **kwargs) -> Iterator[IO[Any]]:
     """Common text/binary staging and cleanup, including interrupted writes."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".tmp", dir=target.parent)
     tmp = Path(tmp_name)
     handle = None
     try:

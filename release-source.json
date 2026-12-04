@@ -183,12 +183,12 @@
     "src/gf2_account_import/weapon_slot_observations.py": "1ebd28294298bda19eaf9ab5e6ea73f29ce0c26e19faf8e6a6606a9e964f00f0",
     "src/gf2_account_import/wire_probe.py": "ea55bcc5997175197b96761dc23dfcf62835436c9b437dedb4e237fd70a4ac9c",
     "src/gfl2tool/__init__.py": "0ac56b6a8e63d4137feaf4753032161197336e5d993d1fb08797e114c72b4980",
-    "src/gfl2tool/_version.py": "7c6851178949aad7310698c3880dc35557a854ed167947c761d8560699096455",
+    "src/gfl2tool/_version.py": "5673e3480961822f0f7e93502e71cad13ec0fe6e0b9ffbd4b2e1d9d11bd53b61",
     "src/gfl2tool/account_csv.py": "7ee314f500920ee377991bc9ae3b547201b899cfc8f950ea1643d2be7613c6bf",
     "src/gfl2tool/account_extension.py": "693462bb755f9d8f91d31fe0a0b0f7cd7c567358be0a46d118514371abba39fd",
     "src/gfl2tool/affinity.py": "6447f78fac92beaae883769e1129713f4fec4ffce2108a77f46999e566d00fd3",
     "src/gfl2tool/arrow_labels.py": "ab8bbf38c3642a8e64a1cb1fdc60e94130cdb99344370b59fef73f065db7af2c",
-    "src/gfl2tool/atomic_io.py": "54c56ba84f9108a3adeeeaf2ae6493cfe25db4169de51b0fb4edf8bd273a4041",
+    "src/gfl2tool/atomic_io.py": "228721761b6808a545453b00efd2202ee10a83dcaffb2b0a1fdb4a6eb49a3517",
     "src/gfl2tool/cli.py": "dbb687340ddee2c2f51ab67d0af9f4eac9c57e0b4dd8b43a4bae46cb75828e4f",
     "src/gfl2tool/cooking.py": "9c3f708d95c708ac2abf8102ce9ac535f3eb5f78342eb35c34af58c456ca0f13",
     "src/gfl2tool/font_resources.py": "32c4c4562d908f3289b5136f9c7724102745d9247b20b4ad53f6230c0d7735a7",
@@ -289,7 +289,7 @@
     "src/gfl2tool/services/__init__.py": "b2b3e51f2ff52c2d98b60d8a9d8ceeaecd482145d80affe8cc997d5ad8e83cda",
     "src/gfl2tool/services/account_captures.py": "d8bbb86fde019d45846a5006bcefb01c8900c4a5885c72f716a95344f3a4971c",
     "src/gfl2tool/services/account_reference.py": "a8af2699b9d87272c788526fa16e11b1e541f724651f41cca93f0f218dd8e342",
-    "src/gfl2tool/services/account_reference_bridge.py": "aff498cda2023c7d08bd409713509b53c80cd6b9b87359514eabb6f364c3b45b",
+    "src/gfl2tool/services/account_reference_bridge.py": "a35a11d3b397c461552db02163acdde29045c02adfbf06f243c2fb6e6587ee61",
     "src/gfl2tool/services/account_snapshot_diff.py": "2ad8f1d9bfbd80babcb2b5d71a3aca87e25ccca309b09570ffcf2cc6647b525c",
     "src/gfl2tool/services/account_v35.py": "e67d8db5a361464d2f6dd13003738d0355b8516f3c3d4d5660cdab33473660d5",
     "src/gfl2tool/services/affinity_inventory.py": "464e6b0687e0d28353e758458e93b88d7d0b112198f109c040e977b4408879d7",
@@ -685,7 +685,7 @@
     "start_gfl2_tools.bat": "896378f745c87365d7d1d459c9bc3833eaf13e0bc16258660c65dccae8aeba93",
     "tools/apply_program_update.py": "b3553bd5fdfe97bbaea1fe3adf58e96e86256057587a2f760c16b507bd0d1f22",
     "tools/audit_account_loadouts.py": "e60dadf1590089e30667f458e03b21d752261117e710ed580a272e2cccd15ba2",
-    "tools/build_executable.py": "594ce10b26a7f135e5291bb06717811d7512181684d7f428f9cee5384063d137",
+    "tools/build_executable.py": "82f185e6cade1206da7ffa7d355d78f674344a6787c4c6872abef4c33a382628",
     "tools/check_windows_release_env.py": "2157f230aca10ea3cf2ca9928f8f9a0d66607176d5e4adbea5db8b83218e91b3",
     "tools/frozen_main.py": "c4f3f807a575c161bfd21ef25ae2f872fd56fbadfdeb53fa640bcba962fa4698",
     "tools/install_pretendard.py": "9deef6aea9b58a57f7a3079c4a78bb3cf641587f9dfa6e6aeb38218c4b703911",
@@ -2189,5 +2189,5 @@
     "tools/verify_release_artifacts.py"
   ],
   "schema": 2,
-  "version": "2.0.0"
+  "version": "2.0.1"
 }
