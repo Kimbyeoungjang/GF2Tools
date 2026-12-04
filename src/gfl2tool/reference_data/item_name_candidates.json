@@ -1,0 +1,264 @@
+{
+  "schema": 1,
+  "source": "GF2Tools-api account_reference.json, Table 1216453, blob 132777d30fa777083b41837c6fa73b28a8005cfe",
+  "entries": [
+    {
+      "id": 300003,
+      "name_ko": "평범한 RAM",
+      "status": "user_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300004,
+      "name_ko": "대용량 RAM",
+      "status": "user_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300005,
+      "name_ko": "차세대 RAM",
+      "status": "user_verified",
+      "gift_base": 100
+    },
+    {
+      "id": 300006,
+      "name_ko": "최신형 통신기",
+      "status": "table_verified",
+      "gift_base": 100
+    },
+    {
+      "id": 300007,
+      "name_ko": "게임기",
+      "status": "table_verified",
+      "gift_base": 100
+    },
+    {
+      "id": 300008,
+      "name_ko": "태블릿 PC",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300009,
+      "name_ko": "캠코더",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300010,
+      "name_ko": "VR 고글",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300011,
+      "name_ko": "그래픽 태블릿",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300012,
+      "name_ko": "노이즈 캔슬링 이어폰",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300013,
+      "name_ko": "전자책 단말기",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300014,
+      "name_ko": "온천 휴가권",
+      "status": "table_verified",
+      "gift_base": 100
+    },
+    {
+      "id": 300015,
+      "name_ko": "전시회 티켓",
+      "status": "table_verified",
+      "gift_base": 100
+    },
+    {
+      "id": 300016,
+      "name_ko": "박물관 기념품",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300017,
+      "name_ko": "극장 할인권",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300018,
+      "name_ko": "콘서트 티켓",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300019,
+      "name_ko": "캠핑 세트",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300020,
+      "name_ko": "도예 인형",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300021,
+      "name_ko": "모형 쿠키",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300022,
+      "name_ko": "유기농 고양이 통조림",
+      "status": "table_verified",
+      "gift_base": 100
+    },
+    {
+      "id": 300023,
+      "name_ko": "정교한 다구",
+      "status": "table_verified",
+      "gift_base": 100
+    },
+    {
+      "id": 300024,
+      "name_ko": "정교한 손거울",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300025,
+      "name_ko": "샤워 세트",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300026,
+      "name_ko": "외장 배터리",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300027,
+      "name_ko": "정교한 만년필",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300028,
+      "name_ko": "합성 조미료",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300029,
+      "name_ko": "소체 보수액",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300030,
+      "name_ko": "커플 반지",
+      "status": "table_verified",
+      "gift_base": 100
+    },
+    {
+      "id": 300031,
+      "name_ko": "심오한 펜던트",
+      "status": "table_verified",
+      "gift_base": 100
+    },
+    {
+      "id": 300032,
+      "name_ko": "우울 귀걸이",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300033,
+      "name_ko": "테마 팔찌",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300034,
+      "name_ko": "스파이크 목줄",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300035,
+      "name_ko": "금속 프레임 안경",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300036,
+      "name_ko": "수공예 팔찌",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300037,
+      "name_ko": "알록달록 머리 장식",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300038,
+      "name_ko": "다육이 분재",
+      "status": "table_verified",
+      "gift_base": 100
+    },
+    {
+      "id": 300039,
+      "name_ko": "진귀한 서책",
+      "status": "table_verified",
+      "gift_base": 100
+    },
+    {
+      "id": 300040,
+      "name_ko": "클래식 음반",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300041,
+      "name_ko": "석재 장식품",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300042,
+      "name_ko": "소박한 액자",
+      "status": "table_verified",
+      "gift_base": 60
+    },
+    {
+      "id": 300043,
+      "name_ko": "흑요 토끼 인형",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300044,
+      "name_ko": "감각적인 포스터",
+      "status": "table_verified",
+      "gift_base": 40
+    },
+    {
+      "id": 300045,
+      "name_ko": "디너게이트 모형",
+      "status": "table_verified",
+      "gift_base": 40
+    }
+  ]
+}

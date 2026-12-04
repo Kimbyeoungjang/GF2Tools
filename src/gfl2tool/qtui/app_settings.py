@@ -59,6 +59,13 @@ class AppSettings:
     def __init__(self, settings: QSettings | None = None):
         self._settings = settings or QSettings(ORGANIZATION, APPLICATION)
 
+    def developer_mode(self) -> bool:
+        value = self._settings.value("appearance/developer_mode", False)
+        return value is True or str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+    def set_developer_mode(self, enabled: bool) -> None:
+        self._settings.setValue("appearance/developer_mode", bool(enabled))
+
     def theme(self) -> str:
         return str(self._settings.value(self._KEY_THEME, self.DEFAULT_THEME) or self.DEFAULT_THEME)
 
@@ -100,7 +107,7 @@ class AppSettings:
     def automatic_backup_interval_days(self) -> int:
         try:
             value = int(self._settings.value(self._KEY_AUTO_BACKUP_INTERVAL_DAYS, 14))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             value = 14
         return max(1, min(365, value))
 
@@ -147,7 +154,7 @@ class AppSettings:
                 ),
             )
             return value.normalized()
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return defaults
 
     def set_overlay_appearance(self, appearance: OverlayAppearance) -> None:
@@ -185,6 +192,7 @@ class AppSettings:
             self._settings.setValue(setting_key, getattr(value, key))
 
     def reset(self) -> None:
+        self.set_developer_mode(False)
         self.set_theme(self.DEFAULT_THEME)
         self.set_program_update_release_url(self.DEFAULT_PROGRAM_UPDATE_RELEASE_URL)
         self.set_program_update_auto_check(True)
@@ -200,6 +208,7 @@ class AppSettings:
         return {
             "schema": 1,
             "theme": self.theme(),
+            "developer_mode": self.developer_mode(),
             "program_update_release_url": self.program_update_release_url(),
             "program_update_auto_check": self.program_update_auto_check(),
             "automatic_backup_enabled": self.automatic_backup_enabled(),
@@ -213,19 +222,23 @@ class AppSettings:
     def apply_snapshot(self, payload: object) -> None:
         if not isinstance(payload, dict):
             return
+        if type(payload.get("developer_mode")) is bool:
+            self.set_developer_mode(payload["developer_mode"])
         theme_value = payload.get("theme")
         if theme_value:
             self.set_theme(str(theme_value))
         if "program_update_release_url" in payload:
             self.set_program_update_release_url(str(payload.get("program_update_release_url") or ""))
-        if "program_update_auto_check" in payload:
-            self.set_program_update_auto_check(bool(payload.get("program_update_auto_check")))
-        if "automatic_backup_enabled" in payload:
-            self.set_automatic_backup_enabled(bool(payload.get("automatic_backup_enabled")))
+        # JSON snapshots write actual booleans. Do not interpret strings such
+        # as "false" or arbitrary objects as enabled settings.
+        if type(payload.get("program_update_auto_check")) is bool:
+            self.set_program_update_auto_check(payload["program_update_auto_check"])
+        if type(payload.get("automatic_backup_enabled")) is bool:
+            self.set_automatic_backup_enabled(payload["automatic_backup_enabled"])
         if "automatic_backup_interval_days" in payload:
             try:
                 self.set_automatic_backup_interval_days(int(payload.get("automatic_backup_interval_days") or 14))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 self.set_automatic_backup_interval_days(14)
         # ``worker_count`` existed in older snapshots.  Runtime concurrency is
         # now derived automatically from the CPU, so legacy values are accepted
@@ -258,7 +271,7 @@ class AppSettings:
                         ),
                     )
                 )
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 self.set_overlay_appearance(defaults)
         if "formation_cycle_minimum_font_pt" in payload:
             self.set_formation_cycle_minimum_font_pt(

@@ -64,7 +64,7 @@ THEMES = {
         "DISABLED_TEXT": "#9CA2A6",
         "DISABLED_BORDER": "#DCDCD7",
         "SELECT": "#DCECEE",
-        "ACCENT_TEXT": "#FFFFFF",
+        "ACCENT_TEXT": "#181B1E",
         "DANGER_BG": "#FAEAEA",
         "DANGER_BORDER": "#E2B9B9",
         "DANGER_HOVER": "#F4DCDC",
@@ -292,6 +292,9 @@ def _fast_tooltip_style():
 
     class FastToolTipStyle(QProxyStyle):
         def styleHint(self, hint, option=None, widget=None, returnData=None):  # noqa: N802
+            if hint in (getattr(QStyle.StyleHint, "SH_Widget_Animation_Duration", None),
+                        getattr(QStyle.StyleHint, "SH_Widget_Animate", None)):
+                return 0
             if hint == QStyle.StyleHint.SH_ToolTip_WakeUpDelay:
                 return 160
             return super().styleHint(hint, option, widget, returnData)
@@ -340,7 +343,7 @@ def stylesheet() -> str:
     return f"""
     * {{
         font-family: 'Segoe UI', 'Malgun Gothic', sans-serif;
-        font-size: 10pt;
+        font-size: 11pt;
     }}
     QMainWindow, QWidget#AppRoot {{
         background: {BG};
@@ -362,6 +365,10 @@ def stylesheet() -> str:
         border: 0;
         border-right: 1px solid {BORDER};
     }}
+    QScrollArea#SidebarScroll {{
+        background: {SIDEBAR};
+        border: 0;
+    }}
     QFrame#SidebarSeparator {{
         border: 0;
         border-top: 1px solid {BORDER};
@@ -377,6 +384,14 @@ def stylesheet() -> str:
         background: {PANEL_ALT};
         border: 1px solid {BORDER};
         border-radius: 4px;
+    }}
+    QFrame#FormationRosterRow {{
+        background: {PANEL_ALT};
+        border: 1px solid {BORDER};
+        border-radius: 4px;
+    }}
+    QFrame#FormationRosterRow[selected="true"] {{
+        border: 2px solid {ACCENT};
     }}
     QFrame#ChecklistCategoryCard {{
         background: {PANEL_ALT};
@@ -424,20 +439,24 @@ def stylesheet() -> str:
         font-size: 8pt;
         font-weight: 650;
     }}
-    QPushButton {{
+    QPushButton, QToolButton {{
         background: {BUTTON_BASE};
         color: {TEXT};
         border: 1px solid {BUTTON_BORDER};
         border-radius: 4px;
-        padding: 7px 12px;
+        padding: 6px 12px;
+        min-height: 24px;
     }}
-    QPushButton:hover {{
+    QPushButton:focus, QToolButton:focus {{
+        border-color: {INFO};
+    }}
+    QPushButton:hover, QToolButton:hover {{
         background: {BUTTON_HOVER};
     }}
     QPushButton:pressed {{
         background: {BUTTON_PRESSED};
     }}
-    QPushButton:disabled {{
+    QPushButton:disabled, QToolButton:disabled {{
         background: {DISABLED_BG};
         color: {DISABLED_TEXT};
         border-color: {DISABLED_BORDER};
@@ -445,8 +464,11 @@ def stylesheet() -> str:
     QPushButton#AccentButton {{
         background: {ACCENT};
         color: {ACCENT_TEXT};
-        border: 0;
+        border: 1px solid {ACCENT};
         font-weight: 700;
+    }}
+    QPushButton#AccentButton:focus {{
+        border-color: {ACCENT_TEXT};
     }}
     QPushButton#AccentButton:hover {{
         background: {ACCENT_HOVER};
@@ -456,9 +478,17 @@ def stylesheet() -> str:
         color: {DANGER_TEXT};
         border-color: {DANGER_BORDER};
     }}
+    QPushButton#DangerButton:focus {{
+        border-color: {INFO};
+    }}
     QPushButton#DangerButton:hover {{
         background: {DANGER_HOVER};
         border-color: {DANGER};
+    }}
+    QPushButton#AccentButton:disabled, QPushButton#DangerButton:disabled {{
+        background: {DISABLED_BG};
+        color: {DISABLED_TEXT};
+        border-color: {DISABLED_BORDER};
     }}
     QToolButton#StepButton {{
         background: {SCROLL};
@@ -501,10 +531,11 @@ def stylesheet() -> str:
         background: {DANGER_BG};
     }}
     QPushButton#NavButton {{
-        border: 0;
+        border: 1px solid transparent;
+        border-left: 3px solid transparent;
         border-radius: 4px;
         text-align: left;
-        padding: 10px 11px;
+        padding: 9px 10px;
         color: {MUTED};
         background: transparent;
     }}
@@ -517,6 +548,12 @@ def stylesheet() -> str:
         color: {TEXT};
         border-left: 3px solid {ACCENT};
         font-weight: 700;
+    }}
+    QPushButton#NavButton:focus {{
+        border-color: {INFO};
+    }}
+    QPushButton#NavButton:checked:focus {{
+        border-left: 3px solid {ACCENT};
     }}
     QPushButton#DictionaryCategoryButton {{
         min-width: 96px;
@@ -652,7 +689,7 @@ def stylesheet() -> str:
     }}
     QListWidget#DictionaryEntryList::item {{
         border: 0;
-        border-bottom: 1px solid {_rgba(BORDER, 150)};
+        border-bottom: 1px solid {BUTTON_BORDER};
         padding: 9px 10px;
         margin: 1px 0;
     }}
@@ -706,8 +743,16 @@ def stylesheet() -> str:
         selection-background-color: {SELECT};
         selection-color: {TEXT};
     }}
+    QSpinBox[clearNumberEditor="true"] {{
+        color: {TEXT};
+        background: {PANEL_ALT};
+        border: 1px solid {BUTTON_BORDER};
+        padding: 6px 10px;
+        font-weight: 700;
+        min-height: 25px;
+    }}
     QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus,
-    QTextEdit:focus, QPlainTextEdit:focus, QTableView:focus, QListView:focus, QTreeView:focus {{
+    QTextEdit:focus, QPlainTextEdit:focus, QKeySequenceEdit:focus {{
         border-color: {INFO};
     }}
     QComboBox QAbstractItemView {{
@@ -736,19 +781,8 @@ def stylesheet() -> str:
         background: {SELECT};
         border-color: {INFO};
     }}
-    QCheckBox#ChecklistCheckBox::indicator {{
-        width: 18px;
-        height: 18px;
-        border: 1px solid {BUTTON_BORDER};
-        border-radius: 4px;
-        background: {PANEL_ALT};
-    }}
-    QCheckBox#ChecklistCheckBox::indicator:hover {{
+    QCheckBox#ChecklistCheckBox:focus {{
         border-color: {INFO};
-    }}
-    QCheckBox#ChecklistCheckBox::indicator:checked {{
-        background: {ACCENT};
-        border: 2px solid {ACCENT_HOVER};
     }}
     QListWidget#ChecklistList {{
         background: {PANEL_ALT};
@@ -762,7 +796,7 @@ def stylesheet() -> str:
         min-height: 28px;
         padding: 10px 12px;
         margin: 2px 0;
-        border-bottom: 1px solid {_rgba(BORDER, 150)};
+        border-bottom: 1px solid {BUTTON_BORDER};
     }}
     QListWidget#ChecklistList::item:hover {{
         background: {BUTTON_HOVER};
@@ -787,6 +821,12 @@ def stylesheet() -> str:
         selection-background-color: {SELECT};
         selection-color: {TEXT};
     }}
+    QTableView {{
+        gridline-color: {MUTED};
+    }}
+    QTableView:focus, QTreeView:focus, QListView:focus {{
+        border-color: {INFO};
+    }}
     QScrollArea#PageScroll, QScrollArea#ResultScroll, QScrollArea#GroupedDollScroll,
     QScrollArea#FormationMemberScroll, QScrollArea#TargetProfileScroll,
     QScrollArea#DictionaryDollScroll {{
@@ -798,6 +838,10 @@ def stylesheet() -> str:
         border: 1px solid {BORDER};
         border-radius: 7px;
         padding: 2px;
+    }}
+    QTreeWidget#RemoldingGroupedTree:focus, QListWidget#DictionaryEntryList:focus,
+    QListWidget#ChecklistList:focus {{
+        border-color: {INFO};
     }}
     QTextEdit#LogView, QPlainTextEdit#LogView {{
         background: {LOG_BG};
@@ -813,7 +857,8 @@ def stylesheet() -> str:
         background: {PANEL_ALT};
         color: {MUTED};
         border: 0;
-        border-bottom: 1px solid {BORDER};
+        border-bottom: 1px solid {MUTED};
+        border-right: 1px solid {MUTED};
         padding: 7px;
         font-weight: 650;
     }}
@@ -941,3 +986,8 @@ def stylesheet() -> str:
         font-size: 14px;
     }}
     """
+
+# High contrast changed-slot markers, common to all themes.
+CHANGED_SLOT_BG = "#F4D58D"
+CHANGED_SLOT_TEXT = "#30220A"
+CHANGED_SLOT_BORDER = "#B67B00"

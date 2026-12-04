@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QToolButton,
     QToolTip,
     QTableView,
@@ -27,6 +28,8 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
+from .rich_text import game_markup_to_plain_text
+from .layout_geometry import window_size_limits
 
 
 PAGE_MARGINS = (20, 18, 20, 18)
@@ -48,6 +51,8 @@ def show_error(parent: QWidget, title: str, error: object) -> None:
     box = QMessageBox(parent)
     box.setIcon(QMessageBox.Icon.Critical)
     box.setWindowTitle(str(title))
+    # Exception text is data, not trusted rich text (paths and messages may contain HTML).
+    box.setTextFormat(Qt.TextFormat.PlainText)
     box.setText(summary)
     if summary != detail:
         box.setDetailedText(detail)
@@ -68,6 +73,27 @@ def replace_table_model(view: QAbstractItemView, model: Any) -> None:
             pass
 
 
+def _configure_stretch_header(
+    header: QHeaderView, stretch_last: bool, stretch_column: int | None,
+) -> None:
+    """Restore the previous explicit stretch mode before applying a new one."""
+    column = int(stretch_column) if stretch_column is not None else None
+    if column is not None and not 0 <= column < header.count():
+        raise ValueError(f"Invalid stretch column: {column}")
+    header.setStretchLastSection(False)
+    previous = getattr(header, "_gfl2_explicit_stretch", None)
+    if previous is not None:
+        old_column, old_mode = previous
+        if 0 <= old_column < header.count():
+            header.setSectionResizeMode(old_column, old_mode)
+        header._gfl2_explicit_stretch = None
+    if column is not None:
+        header._gfl2_explicit_stretch = (column, header.sectionResizeMode(column))
+        header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
+    else:
+        header.setStretchLastSection(bool(stretch_last))
+
+
 def configure_table_view(
     view: QTableView,
     *,
@@ -75,17 +101,18 @@ def configure_table_view(
     hidden: set[int] | None = None,
     sorting: bool = True,
     stretch_last: bool = True,
+    stretch_column: int | None = None,
     select_rows: bool = False,
     extended_selection: bool = False,
 ) -> QTableView:
     """Apply the project's common table behavior without expensive auto sizing."""
     view.setAlternatingRowColors(True)
-    view.setShowGrid(False)
+    view.setShowGrid(True)
     view.verticalHeader().setVisible(False)
     view.setSortingEnabled(bool(sorting))
 
-    if stretch_last:
-        view.horizontalHeader().setStretchLastSection(True)
+    header = view.horizontalHeader()
+    _configure_stretch_header(header, stretch_last, stretch_column)
     if select_rows:
         view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         selection_mode = (
@@ -121,17 +148,19 @@ def configure_tree_widget(
     tree.verticalScrollBar().setSingleStep(24)
 
     header = tree.header()
-    if stretch_column is not None:
-        header.setStretchLastSection(False)
-        header.setSectionResizeMode(int(stretch_column), QHeaderView.ResizeMode.Stretch)
-    elif stretch_last:
-        header.setStretchLastSection(True)
+    _configure_stretch_header(header, stretch_last, stretch_column)
     if select_rows:
         tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
     for column, width in (widths or {}).items():
         tree.setColumnWidth(int(column), int(width))
     return tree
+
+
+def set_technical_columns_visible(view: QTreeWidget | QTableView, columns, visible: bool) -> None:
+    """Toggle diagnostics columns without dropping model data."""
+    for column in columns:
+        view.setColumnHidden(column, not visible)
 
 
 class CancellableJobDialogMixin:
@@ -297,15 +326,74 @@ def page_layout(parent: QWidget, title: str, subtitle: str = "") -> QVBoxLayout:
     return layout
 
 
-def dialog_layout(parent: QWidget) -> QVBoxLayout:
-    """Create the common content layout used by modal dialogs."""
-    layout = QVBoxLayout(parent)
+def fit_window_to_screen(
+    widget: QWidget, preferred: tuple[int, int], minimum: tuple[int, int],
+) -> tuple[int, int]:
+    """Set the initial client size using the parent/current screen work area."""
+    parent = widget.parentWidget()
+    screen = parent.screen() if parent is not None else widget.screen()
+    geometry = screen.availableGeometry() if screen is not None else None
+    available = (geometry.width(), geometry.height()) if geometry is not None else None
+    size, minimum_size = window_size_limits(preferred, minimum, available)
+    widget.setMinimumSize(*minimum_size)
+    widget.resize(*size)
+    return size
+
+
+def dialog_layout(
+    parent: QWidget,
+    *,
+    preferred: tuple[int, int] | None = None,
+    minimum: tuple[int, int] | None = None,
+) -> QVBoxLayout:
+    """Create a modal layout, adding scrolling when its normal size will not fit.
+
+    Existing callers without sizes retain the direct layout. On small work areas
+    the original content minimum is preserved inside a scroll area, not imposed
+    on the dialog itself. Both horizontal and vertical scrollbars are available.
+    """
+    if (preferred is None) != (minimum is None):
+        raise ValueError("preferred and minimum must be supplied together")
+    host = parent
+    if preferred is not None and minimum is not None:
+        fitted = fit_window_to_screen(parent, preferred, minimum)
+        if fitted != preferred:
+            outer = QVBoxLayout(parent)
+            outer.setContentsMargins(0, 0, 0, 0)
+            scroll = QScrollArea(parent)
+            scroll.setObjectName("DialogContentScroll")
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            host = QWidget()
+            host.setMinimumSize(*minimum)
+            scroll.setWidget(host)
+            outer.addWidget(scroll)
+    layout = QVBoxLayout(host)
     layout.setContentsMargins(*DIALOG_MARGINS)
     layout.setSpacing(DIALOG_SPACING)
     return layout
 
 
-def section_panel(title: str, subtitle: str = "") -> tuple[QFrame, QVBoxLayout]:
+def ability_weight_grid(fields, default_field):
+    """Two compact columns of keyboard-accessible ability weight controls."""
+    grid = QGridLayout()
+    grid.setHorizontalSpacing(12)
+    grid.setVerticalSpacing(6)
+    spins = {}
+    for index, (field, name) in enumerate(fields.items()):
+        label = QLabel(name)
+        spin = QSpinBox()
+        spin.setRange(0, 100)
+        spin.setValue(int(field == default_field))
+        label.setBuddy(spin)
+        row, column = divmod(index, 2)
+        grid.addWidget(label, row, column * 2)
+        grid.addWidget(spin, row, column * 2 + 1)
+        spins[field] = spin
+    return grid, spins
+
+
+def section_panel(title: str, subtitle: str = "", *, visible_subtitle: bool = False) -> tuple[QFrame, QVBoxLayout]:
     """Create a consistent bordered section used by dense operational pages."""
     panel = QFrame()
     panel.setObjectName("Panel")
@@ -323,6 +411,11 @@ def section_panel(title: str, subtitle: str = "") -> tuple[QFrame, QVBoxLayout]:
         panel.setAccessibleDescription(subtitle)
     heading_row.addStretch(1)
     layout.addLayout(heading_row)
+    if subtitle and visible_subtitle:
+        hint = QLabel(subtitle)
+        hint.setObjectName("Muted")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
     return panel, layout
 
 
@@ -361,8 +454,7 @@ class ResultDialog(QDialog):
     def __init__(self, title: str, parent=None):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(*RESULT_DIALOG_SIZE)
-        self.setMinimumSize(*RESULT_DIALOG_MIN_SIZE)
+        fit_window_to_screen(self, RESULT_DIALOG_SIZE, RESULT_DIALOG_MIN_SIZE)
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
 
         root = dialog_layout(self)
@@ -393,6 +485,7 @@ class ResultDialog(QDialog):
     def add_title(self, text: str, muted: str = "") -> None:
         label = QLabel(text)
         label.setObjectName("PageTitle")
+        label.setWordWrap(True)
         self.host.addWidget(label)
 
         if muted:
@@ -418,6 +511,7 @@ class ResultDialog(QDialog):
         if shortages:
             warning = QLabel(" · ".join(shortages))
             warning.setObjectName("WarningText")
+            warning.setWordWrap(True)
             self.host.addWidget(warning)
 
         body = QWidget()
@@ -511,14 +605,33 @@ class ResultDialog(QDialog):
             grid.addWidget(card, 0, column)
 
         stage = phenomenon_status.get("desired_stage")
-        level = int(phenomenon_status.get("character_level") or 60)
-        footer = QLabel(
-            f"목표 현상 {stage or '—'} · "
-            f"{'달성' if desired_state.get('active') else '미달'} · Lv.{level}/60"
+        level = int(phenomenon_status.get("character_level", 60))
+        status_text = (
+            "미확인" if not phenomenon_status.get("requirements_known", True)
+            else "달성" if desired_state.get("active") else "미달"
         )
+        footer = QLabel(f"목표 현상 {stage or '—'} · {status_text} · 코어 Lv.{level}/60 (계산)")
         footer.setObjectName("Muted")
         grid.addWidget(footer, 1, 0, 1, len(theme.FACTOR_ORDER))
         self.host.addWidget(panel)
+        definitions = [row for row in phenomenon_status.get("stages", []) if row.get("phenomenon_id")]
+        if definitions:
+            effects = QFrame()
+            effects.setObjectName("PanelAlt")
+            layout = QVBoxLayout(effects)
+            completed = sum(bool(row.get("active")) for row in definitions)
+            heading = QLabel(f"현상 이미지 {completed}/{len(definitions)} · 계산 결과")
+            heading.setObjectName("SectionTitle")
+            layout.addWidget(heading)
+            for row in definitions:
+                status = "충족" if row.get("active") else "코어 Lv. 미달" if not row.get("level_met") else "인자 미달"
+                description = game_markup_to_plain_text(row.get("description_ko")) or "효과 설명 없음"
+                label = QLabel(f"{row['stage']} · Lv.{row['min_level']} · {status}\n{description}")
+                label.setTextFormat(Qt.TextFormat.PlainText)
+                label.setWordWrap(True)
+                label.setObjectName("SuccessText" if row.get("active") else "Muted")
+                layout.addWidget(label)
+            self.host.addWidget(effects)
 
     @staticmethod
     def _factor_status_card(

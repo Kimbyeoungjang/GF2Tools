@@ -6,6 +6,7 @@ from typing import Any
 
 from .. import reference
 from ..atomic_io import atomic_write_json
+from .equipment_descriptions import resolve_key_terms
 
 CATALOG_SCHEMA = 1
 USER_EQUIPMENT_SCHEMA = 1
@@ -24,14 +25,59 @@ def _empty_catalog() -> dict[str, Any]:
 
 
 class TacticEquipmentCatalog:
-    """Offline reference catalog imported through data/reference_data.
-
-    The main application loads this catalog only from its bundled/reference-data
-    store. Updated catalogs are applied through the reference-data import UI.
-    """
+    """Offline reference catalog augmented by the already-installed Table cache."""
 
     def __init__(self, repo):
         self.repo = repo
+
+    def _merge_installed_combined_keys(self, payload: dict[str, Any]) -> None:
+        """Use already-installed Table keys without requiring a re-download.
+
+        Older builds normalized only common_keys.json. After a source update,
+        the complete `combined_keys.json` may still be present in the verified
+        local site cache even though its normalization was skipped previously.
+        Add only missing IDs; do not overwrite any user-imported catalog rows.
+        """
+        path = (self.repo.path.parent / "remote-api-cache" / "site" /
+                "api" / "v1" / "combined_keys.json")
+        if not path.is_file():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            rows = raw.get("items") if isinstance(raw, dict) else None
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return
+        if not isinstance(rows, list):
+            return
+        common = payload.get("common_keys")
+        if not isinstance(common, list):
+            return
+        known = {
+            int(row.get("id") or 0) for row in common
+            if isinstance(row, dict) and str(row.get("id") or "").isdigit()
+        }
+        for raw_row in rows:
+            if not isinstance(raw_row, dict):
+                continue
+            try:
+                did = int(raw_row.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if did <= 0 or did in known:
+                continue
+            common.append({
+                "id": did,
+                "name": str(raw_row.get("name_ko") or ""),
+                "description": str(raw_row.get("description_ko") or raw_row.get("stat_description_ko") or ""),
+                "source": str(raw_row.get("category_ko") or "결합키"),
+                "key_family": "combined",
+                **({"doll_id": int(raw_row["gun_id"])} if str(raw_row.get("gun_id") or "").isdigit() else {}),
+            })
+            known.add(did)
+        payload["verified_name_counts"] = {
+            key: len(payload.get(key) or [])
+            for key in ("weapons", "common_keys", "fixed_keys", "expansion_keys")
+        }
 
     def load(self) -> dict[str, Any]:
         reference.configure_override_root(self.repo.path.parent)
@@ -44,6 +90,12 @@ class TacticEquipmentCatalog:
         payload.setdefault("schema", CATALOG_SCHEMA)
         for key in ("weapons", "common_keys", "fixed_keys", "expansion_keys"):
             payload.setdefault(key, [])
+        # Work for users whose already-installed Table predates this code fix.
+        # Never mutate the on-disk reference override just to display a key.
+        payload["common_keys"] = list(payload.get("common_keys") or [])
+        self._merge_installed_combined_keys(payload)
+        for key in ("common_keys", "fixed_keys", "expansion_keys"):
+            payload[key] = [resolve_key_terms(row) if isinstance(row, dict) else row for row in payload[key]]
         payload.setdefault(
             "verified_name_counts",
             {key: len(payload.get(key) or []) for key in ("weapons", "common_keys", "fixed_keys", "expansion_keys")},
@@ -73,13 +125,21 @@ class ImportedEquipmentStore:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError):
             return {"schema": USER_EQUIPMENT_SCHEMA, "dolls": {}, "weapons_by_uid": {}}
-        if not isinstance(payload, dict) or int(payload.get("schema") or 0) != USER_EQUIPMENT_SCHEMA:
+        if not isinstance(payload, dict) or type(payload.get("schema")) is not int or payload["schema"] != USER_EQUIPMENT_SCHEMA:
             return {"schema": USER_EQUIPMENT_SCHEMA, "dolls": {}, "weapons_by_uid": {}}
-        return {
+        # A sidecar may have been edited, truncated or produced by an older
+        # exporter. Do not let malformed collection types crash Inventory UI.
+        dolls = payload.get("dolls")
+        weapons = payload.get("weapons_by_uid")
+        result = {
             "schema": USER_EQUIPMENT_SCHEMA,
-            "dolls": dict(payload.get("dolls") or {}),
-            "weapons_by_uid": dict(payload.get("weapons_by_uid") or {}),
+            "dolls": dict(dolls) if isinstance(dolls, dict) else {},
+            "weapons_by_uid": dict(weapons) if isinstance(weapons, dict) else {},
         }
+        for key in ("attachments_by_uid", "common_keys_by_uid", "items_by_id"):
+            if isinstance(payload.get(key), dict):
+                result[key] = dict(payload[key])
+        return result
 
     def save(self, payload: dict[str, Any]) -> Path:
         clean = {
@@ -87,6 +147,9 @@ class ImportedEquipmentStore:
             "dolls": dict(payload.get("dolls") or {}),
             "weapons_by_uid": dict(payload.get("weapons_by_uid") or {}),
         }
+        for key in ("attachments_by_uid", "common_keys_by_uid", "items_by_id"):
+            if isinstance(payload.get(key), dict):
+                clean[key] = dict(payload[key])
         self.path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(self.path, clean, ensure_ascii=False, indent=2)
         return self.path

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal, QSettings
+from datetime import datetime, timezone, timedelta
+import hashlib
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -77,31 +79,39 @@ class DashboardPage(DeferredRefreshPage):
         self._hero_target = "data_sync"
         self._checklist_payload: dict | None = None
         self._checklist_dirty = False
+        self._pending_checks: dict[tuple[str, str], bool] = {}
+        self._checklist_structure = None
+        self._check_widgets = {}
+        self._category_titles = {}
+        self._checklist_period_timer = QTimer(self)
+        self._checklist_period_timer.setInterval(60_000)
+        self._checklist_period_timer.timeout.connect(self._refresh_checklist_period)
+        self._checklist_period_timer.timeout.connect(self._refresh_data_notice)
         self._checklist_save_timer = QTimer(self)
         self._checklist_save_timer.setSingleShot(True)
         self._checklist_save_timer.setInterval(1200)
         self._checklist_save_timer.timeout.connect(self._flush_checklist_changes)
 
         root = page_layout(self, "대시보드")
-        root.addWidget(self._build_status_hero())
+        root.addWidget(self._build_workflow_panel())
+        self.hero = self._build_status_hero()
+        root.addWidget(self.hero)
         root.addLayout(self._build_metrics_grid())
         root.addWidget(self._build_checklist_panel())
-        root.addWidget(self._build_workflow_panel())
-        root.addWidget(self._build_status_panel())
         root.addStretch(1)
 
     def _build_status_hero(self) -> QFrame:
         panel = QFrame()
         panel.setObjectName("Panel")
         layout = QHBoxLayout(panel)
-        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(16)
 
         text = QVBoxLayout()
         text.setSpacing(5)
         title_row = QHBoxLayout()
         self.hero_title = QLabel("보유 데이터 확인 중")
-        self.hero_title.setObjectName("PageTitle")
+        self.hero_title.setObjectName("SectionTitle")
         title_row.addWidget(self.hero_title)
         title_row.addStretch(1)
         text.addLayout(title_row)
@@ -111,6 +121,10 @@ class DashboardPage(DeferredRefreshPage):
         self.hero_action.setObjectName("AccentButton")
         self.hero_action.clicked.connect(lambda: self.navigateRequested.emit(self._hero_target))
         layout.addWidget(self.hero_action)
+        snooze = QPushButton("7일간 다시 보지 않기")
+        snooze.clicked.connect(self._snooze_data_notice)
+        layout.addWidget(snooze)
+        panel.hide()
         return panel
 
     def _build_metrics_grid(self) -> QGridLayout:
@@ -153,18 +167,44 @@ class DashboardPage(DeferredRefreshPage):
             if nested is not None:
                 DashboardPage._clear_layout(nested)
 
-    def _render_checklist(self) -> None:
+    def _refresh_checklist_period(self) -> None:
+        try:
+            self._render_checklist()
+        except Exception as exc:
+            self.refreshFailed.emit(str(exc))
+
+    def _render_checklist(self, payload: dict | None = None) -> None:
         # A refresh can arrive while the user is rapidly checking rows. Never
         # force a synchronous disk write or replace the live in-memory state in
         # that case; doing so made the checkbox appear to lag or briefly ignore
         # clicks on Windows. Calendar/reset reloads still happen whenever there
         # are no unsaved local edits.
-        if self._checklist_dirty and self._checklist_payload is not None:
-            payload = self._checklist_payload
-        else:
-            payload = self.checklist.load()
-            self._checklist_payload = payload
+        if payload is None:
+            if self._checklist_dirty and self._checklist_payload is not None:
+                payload = self._checklist_payload
+            else:
+                payload = self.checklist.load()
+                self._checklist_payload = payload
+        structure = tuple(
+            (category, tuple((row["id"], row["label"]) for row in payload["items"][category]))
+            for category in CATEGORIES
+        )
+        if structure == self._checklist_structure:
+            for category in CATEGORIES:
+                for row in payload["items"][category]:
+                    widget = self._check_widgets[(category, row["id"])]
+                    if widget.isChecked() == bool(row["checked"]):
+                        continue
+                    previous = widget.blockSignals(True)
+                    try:
+                        widget.setChecked(bool(row["checked"]))
+                    finally:
+                        widget.blockSignals(previous)
+            self._update_checklist_summary(payload)
+            return
         self._clear_layout(self.checklist_grid)
+        self._check_widgets.clear()
+        self._category_titles.clear()
         for column, category in enumerate(CATEGORIES):
             box = QFrame()
             box.setObjectName("ChecklistCategoryCard")
@@ -180,6 +220,7 @@ class DashboardPage(DeferredRefreshPage):
             title.setObjectName("SectionTitle")
             title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             box_layout.addWidget(title)
+            self._category_titles[category] = title
             for row in rows:
                 checkbox = _ImmediateCheckBox(str(row.get("label") or ""))
                 checkbox.setObjectName("ChecklistCheckBox")
@@ -190,6 +231,7 @@ class DashboardPage(DeferredRefreshPage):
                 checkbox.toggled.connect(
                     lambda checked, c=category, i=item_id: self._checklist_toggled(c, i, checked)
                 )
+                self._check_widgets[(category, item_id)] = checkbox
                 box_layout.addWidget(checkbox)
             # Daily has more rows than weekly/monthly. Keep every category
             # anchored to the top and leave the remaining shared card height
@@ -198,9 +240,13 @@ class DashboardPage(DeferredRefreshPage):
             self.checklist_grid.addWidget(box, 0, column, alignment=Qt.AlignmentFlag.AlignTop)
         for column in range(len(CATEGORIES)):
             self.checklist_grid.setColumnStretch(column, 1)
+        self._checklist_structure = structure
         self._update_checklist_summary(payload)
 
     def _update_checklist_summary(self, payload: dict) -> None:
+        for category, title in self._category_titles.items():
+            rows = payload["items"][category]
+            title.setText(f"{CATEGORY_LABELS[category]}  {sum(bool(row['checked']) for row in rows)}/{len(rows)}")
         self.checklist_summary.setText(
             " · ".join(
                 f"{CATEGORY_LABELS[category]} "
@@ -217,6 +263,7 @@ class DashboardPage(DeferredRefreshPage):
         for item in payload["items"][category]:
             if str(item.get("id") or "") == str(item_id):
                 item["checked"] = bool(checked)
+                self._pending_checks[(category, item_id)] = bool(checked)
                 self._checklist_dirty = True
                 self._update_checklist_summary(payload)
                 # Re-arm a deliberately relaxed timer for every click. Mouse
@@ -226,60 +273,62 @@ class DashboardPage(DeferredRefreshPage):
                 return
         self.request_refresh()
 
-    def _flush_checklist_changes(self, *, durable: bool = False) -> None:
+    def _flush_checklist_changes(self, *, durable: bool = True) -> None:
         if not self._checklist_dirty or self._checklist_payload is None:
             return
         payload = self._checklist_payload
         try:
-            self.checklist.save(payload, durable=durable)
+            self._checklist_payload = self.checklist.merge_checks(
+                payload["periods"], self._pending_checks, durable=durable
+            )
         except Exception as exc:
             self._checklist_dirty = True
             self.refreshFailed.emit(f"체크리스트 저장에 실패했습니다: {exc}")
             return
         self._checklist_dirty = False
+        self._pending_checks.clear()
+        if self.page_active:
+            self._render_checklist(self._checklist_payload)
+
+    def on_activated(self) -> None:
+        self._checklist_period_timer.start()
+        if self._checklist_dirty:
+            self._checklist_save_timer.start()
 
     def on_deactivated(self) -> None:
+        self._checklist_period_timer.stop()
         if self._checklist_save_timer.isActive():
             self._checklist_save_timer.stop()
         self._flush_checklist_changes(durable=True)
 
+    def prepare_close(self) -> None:
+        self._flush_checklist_changes(durable=True)
+        if self._checklist_dirty:
+            raise RuntimeError("체크리스트를 저장하지 못했습니다.")
+        super().prepare_close()
+
     def _build_workflow_panel(self) -> QFrame:
         panel, layout = section_panel("주요 작업")
         grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(10)
+        grid.setSpacing(6)
         for index, (title, page_key, button_text) in enumerate(_WORKFLOWS):
-            card = QFrame()
-            card.setObjectName("PanelAlt")
-            card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(14, 12, 14, 12)
-            card_layout.setSpacing(7)
-            heading_row = QHBoxLayout()
-            heading = QLabel(title)
-            heading.setObjectName("SectionTitle")
-            heading_row.addWidget(heading)
-            heading_row.addStretch(1)
-            card_layout.addLayout(heading_row)
-            card_layout.addStretch(1)
-            button = QPushButton(button_text)
-            if page_key in {"formation", "remolding_optimizer"}:
-                button.setObjectName("AccentButton")
-            button.clicked.connect(
-                lambda _checked=False, key=page_key: self.navigateRequested.emit(key)
-            )
-            card_layout.addWidget(button)
-            grid.addWidget(card, index // 2, index % 2)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
+            button = QPushButton(title)
+            button.setToolTip(button_text)
+            button.clicked.connect(lambda _checked=False, key=page_key: self.navigateRequested.emit(key))
+            grid.addWidget(button, index // 6, index % 6)
+            grid.setColumnStretch(index % 6, 1)
         layout.addLayout(grid)
         return panel
 
-    def _build_status_panel(self) -> QFrame:
-        panel, layout = section_panel("준비 상태")
-        self.sync = QLabel("")
-        self.sync.setWordWrap(True)
-        layout.addWidget(self.sync)
-        return panel
+    def _notice_settings(self):
+        # Scope dismissal to this local database, not another account installation.
+        identity = hashlib.sha256(str(self.repo.path.resolve()).encode()).hexdigest()
+        return QSettings("GFL2 Tools", "GFL2 Tools"), f"dashboard/{identity}/snooze_until"
+
+    def _snooze_data_notice(self):
+        settings, key = self._notice_settings()
+        settings.setValue(key, (datetime.now(timezone.utc) + timedelta(days=7)).isoformat())
+        self.hero.hide()
 
     def refresh(self) -> None:
         self._render_checklist()
@@ -287,7 +336,7 @@ class DashboardPage(DeferredRefreshPage):
         doll_count = int(summary.get("dolls", 0))
         remolding_count = int(summary.get("remoldings", 0))
         data_ready = doll_count > 0 or remolding_count > 0
-        formation_count = len(self.repo.rows("formation_plans", order_by="id"))
+        formation_count = summary.get("formation_plans", 0)
 
         self.cards["dolls"].value.setText(f"{doll_count:,}")
         self.cards["remoldings"].value.setText(f"{remolding_count:,}")
@@ -300,19 +349,26 @@ class DashboardPage(DeferredRefreshPage):
             f"게임 버전 {game_version or '미상'} · 데이터 {data_version or '미상'}"
         )
 
-        if data_ready:
-            self.hero_title.setText("사용자 데이터 준비 완료")
-            self.hero_action.setText("제대 편성 열기")
-            self._hero_target = "formation"
-            self.sync.setText(
-                f"사용자 데이터 · 수동/OCR/파일 동기화 사용 가능 · "
-                f"게임 데이터 {game_version or '미설치'} ({data_version or '버전 미상'})"
-            )
-        else:
-            self.hero_title.setText("보유 데이터를 입력해 주세요")
-            self.hero_action.setText("데이터 동기화 열기")
-            self._hero_target = "data_sync"
-            self.sync.setText(
-                "데이터 동기화에서 보조 툴 사용자 ZIP 또는 기존 GF2Tools 백업을 가져오세요. "
-                f"프로그램 게임 데이터: {game_version or '미설치'} ({data_version or '버전 미상'})"
-            )
+        self._refresh_data_notice(data_ready)
+
+    def _refresh_data_notice(self, data_ready=None):
+        from ...services.remote_catalog import RemoteCatalogBootstrap
+        if data_ready is None:
+            summary = self.repo.inventory_summary()
+            data_ready = bool(summary.get('dolls') or summary.get('remoldings'))
+        installed = RemoteCatalogBootstrap(self.repo.path.parent).installed_identity()
+        baseline = self.repo.get_meta("dashboard_user_data_version")
+        # Existing/manual data with no known import version is not called stale.
+        # Establish a baseline so subsequent catalog changes can be detected.
+        if data_ready and baseline is None and installed:
+            self.repo.set_meta("dashboard_user_data_version", installed)
+            baseline = installed
+        changed = bool(data_ready and baseline and installed and installed != baseline)
+        settings, key = self._notice_settings()
+        try:
+            snoozed = datetime.fromisoformat(str(settings.value(key, ""))) > datetime.now(timezone.utc)
+        except (ValueError, TypeError):
+            snoozed = False
+        self.hero_title.setText("사용자 데이터 업데이트 필요" if changed else "보유 데이터 삽입")
+        self.hero_action.setText("데이터 동기화")
+        self.hero.setVisible((not data_ready or changed) and not snoozed)

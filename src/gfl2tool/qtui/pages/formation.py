@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QSize
 from PySide6.QtWidgets import (
     QApplication,
     QDialogButtonBox,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QSplitter,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -40,15 +41,18 @@ from ...services.remolding_allocation_priority import RemoldingAllocationPriorit
 from ...services.remote_assets import site_asset_cache_path
 from ...services.remolding_recommendation import RemoldingRecommendationService
 from ..data import OwnedDollCatalog, remolding_meta
+from ..app_settings import AppSettings
+from ...services.inventory_presentation import formation_doll_name
 from ..dialogs.doll_picker import DollPickerDialog
 from ..dialogs.doll_image_picker import DollImagePickerDialog
 from ..dialogs.doll_skill_cycles import DollSkillCycleDialog
-from ..dialogs.formation import GameFormationImportDialog
+from ..dialogs.formation import GameFormationImportDialog, show_saved_formation
 from ..dialogs.formation_skill_cycle_order import FormationSkillCycleOrderDialog
 from ..dialogs.share_code import prompt_share_code
-from ..dialogs.formation_optimize import FormationOptimizeDialog, _member_remolding_result
+from ..dialogs.formation_optimize import (FormationOptimizeDialog, _member_remolding_result,
+    formation_priority_entries, open_integrated_recommendation)
 from ..dialogs.remolding_profiles import TargetProfileDialog
-from ..formation_widgets import MemberArtwork, MemberCard, RemoldingPieceSummaryWidget
+from ..formation_widgets import MemberArtwork, MemberCard, RemoldingPieceSummaryWidget, FormationRosterRow
 from ..formation_skill_overlay import FormationSkillCycleOverlayWindow
 from ..images import PortraitLoader
 from ..widgets import ResultDialog, page_layout, show_error
@@ -87,13 +91,22 @@ class FormationPage(DeferredRefreshPage):
         self.new = QPushButton("새 제대")
         self.rename = QPushButton("이름 변경")
         self.import_game = QPushButton("게임 제대 가져오기")
+        self.captured_game = QPushButton("저장 장비·전술")
+        self.captured_game.setToolTip("계획을 가져올 때 보존한 원본 장비 및 전술을 조회합니다.")
+        self.edit_loadouts = QPushButton("장비 편집·최적화", self)
+        self.edit_loadouts.hide()
+        self.edit_loadouts.setObjectName("AccentButton")
+        self.edit_loadouts.setToolTip("공용키·무기·부착물 최종 능력치 최적화 및 장착 계획 편집")
         self.delete = QPushButton("삭제")
         self.delete.setObjectName("DangerButton")
         self.optimize = QPushButton("리몰딩 자동배치")
         self.optimize.setObjectName("AccentButton")
-        self.skill_cycle_order = QPushButton("스킬사이클 순서")
+        self.integrated = QPushButton("통합 추천", self)
+        self.integrated.hide()
+        self.integrated.setToolTip("장비 기여량 기준 부착물·공용키 및 리몰딩 추천. 최종 능력치 최대화와 별개")
+        self.skill_cycle_order = QPushButton("스킬 사이클 순서")
         self.skill_cycle_order.setToolTip("스킬사이클 오버레이에서 위에서부터 표시할 인형 순서를 지정합니다.")
-        self.skill_cycle_overlay = QPushButton("스킬사이클 오버레이")
+        self.skill_cycle_overlay = QPushButton("스킬 사이클 오버레이")
         self.skill_cycle_overlay.setToolTip("지정한 사용 순서대로 현재 제대의 T1~T7 스킬 사이클을 컴팩트하게 띄웁니다.")
         self.share_code = QPushButton("공유 코드")
         self.share_code.setToolTip("스킬 사이클 또는 제대 편성을 공유 코드로 복사하거나, 받은 코드를 불러옵니다.")
@@ -107,17 +120,17 @@ class FormationPage(DeferredRefreshPage):
         self.import_share_action.triggered.connect(self._import_share_code)
         self.share_code.setMenu(share_menu)
 
-        for button in (
-            self.new,
-            self.rename,
-            self.import_game,
-            self.delete,
-            self.optimize,
-            self.skill_cycle_order,
-            self.skill_cycle_overlay,
-            self.share_code,
-        ):
+        for button in (self.new, self.import_game, self.share_code):
             toolbar.addWidget(button)
+        self._add_action_menu(toolbar, "제대 관리", (self.rename, self.captured_game, self.delete))
+        toolbar.addStretch(1)
+        root.addLayout(toolbar)
+
+        toolbar = QHBoxLayout()
+        # 2.0.0: keep future equipment routes implemented but not exposed.
+        toolbar.addWidget(self.optimize)
+        self.integrated.setText("장비·리몰딩 추천")
+        self._add_action_menu(toolbar, "스킬 사이클", (self.skill_cycle_order, self.skill_cycle_overlay))
         toolbar.addSpacing(12)
         toolbar.addWidget(QLabel("전역 계산 레벨"))
         self.calculation_level = QSpinBox()
@@ -126,8 +139,7 @@ class FormationPage(DeferredRefreshPage):
         self.calculation_level.setValue(60)
         self.calculation_level.setMinimumWidth(110)
         self.calculation_level.setToolTip(
-            "리몰딩 계산용 전역 레벨입니다. 기본값은 Lv.60이며, 인형별 개별 계산 레벨이 항상 우선합니다. "
-            "CSV의 dolls.level은 인형 자체 레벨로만 보존되고 리몰딩 계산 레벨로 사용되지 않습니다."
+            "리몰딩 계산 레벨입니다. 인형별 설정이 우선합니다."
         )
         toolbar.addWidget(self.calculation_level)
         self.calculation_level_apply = QPushButton("적용")
@@ -137,12 +149,31 @@ class FormationPage(DeferredRefreshPage):
         toolbar.addStretch(1)
         root.addLayout(toolbar)
 
-    def _build_content(self, root) -> None:
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        root.addWidget(splitter, 1)
+    def _add_action_menu(self, layout, title, buttons):
+        tool = QToolButton(self)
+        tool.setText(title)
+        tool.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(tool)
+        pairs = []
+        for button in buttons:
+            action = menu.addAction(button.text())
+            action.triggered.connect(button.click)
+            button.hide()
+            pairs.append((action, button))
+        def update_actions():
+            for action, button in pairs:
+                action.setEnabled(button.isEnabled())
+        menu.aboutToShow.connect(update_actions)
+        tool.setMenu(menu)
+        layout.addWidget(tool)
 
+    def _build_content(self, root) -> None:
         self.plans = QListWidget()
-        self.plans.setMaximumWidth(260)
+        self.plans.setMinimumHeight(180)
+        self.plans.setSpacing(5)
+        self.plans.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)
         splitter.addWidget(self.plans)
 
         right = QWidget()
@@ -188,14 +219,20 @@ class FormationPage(DeferredRefreshPage):
         right_layout.addWidget(scroll, 1)
 
         splitter.addWidget(right)
-        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 2)
+        splitter.setSizes([185, 615])
+        root.addWidget(splitter, 1)
 
     def _connect_signals(self) -> None:
         self.new.clicked.connect(self._create)
         self.rename.clicked.connect(self._rename)
         self.import_game.clicked.connect(self._import_game)
+        self.captured_game.clicked.connect(self._show_captured_game)
+        self.edit_loadouts.clicked.connect(self._edit_loadouts)
         self.delete.clicked.connect(self._delete)
         self.optimize.clicked.connect(self._optimize)
+        self.integrated.clicked.connect(self._integrated_recommendation)
         self.skill_cycle_order.clicked.connect(self._edit_skill_cycle_order)
         self.skill_cycle_overlay.clicked.connect(self._show_skill_cycle_overlay)
         self.add_members.clicked.connect(self._add_members)
@@ -207,8 +244,11 @@ class FormationPage(DeferredRefreshPage):
         self._refresh_token = None
         self.request_refresh()
 
+    def apply_runtime_settings(self) -> None:
+        self.request_refresh()
+
     def refresh(self) -> None:
-        token = self.repo.state_token()
+        token = (self.repo.state_token(), AppSettings().developer_mode())
         if token == self._refresh_token and self.plan_id is not None:
             return
 
@@ -217,25 +257,35 @@ class FormationPage(DeferredRefreshPage):
         # the next retry with the same repository state token.
         rows = list(self.svc.list())
         previous = self.plan_id
-        self.plans.clear()
-        for row in rows:
-            item = QListWidgetItem(
-                f"{row['name']}  ·  {row.get('member_count', 0)}/{self.svc.MAX_MEMBERS}"
-            )
-            item.setData(Qt.ItemDataRole.UserRole, int(row["id"]))
-            self.plans.addItem(item)
-            if previous and int(row["id"]) == previous:
-                self.plans.setCurrentItem(item)
-
-        if self.plans.count() and self.plans.currentRow() < 0:
-            self.plans.setCurrentRow(0)
-        if not self.plans.count():
-            self.plan_id = None
-            self._render_members(None)
-        self._update_formation_actions()
+        doll_info = self._doll_info()
+        prepared = [(row, self.svc.get(int(row["id"]))) for row in rows]
+        self.plans.blockSignals(True)
+        try:
+            self.plans.clear()
+            selected = None
+            for index, (row, plan) in enumerate(prepared, 1):
+                pid = int(row['id'])
+                item = QListWidgetItem()
+                item.setData(Qt.ItemDataRole.UserRole, pid)
+                item.setText(f"{row['name']} · {row.get('member_count', 0)}/6")
+                widget = FormationRosterRow(index, plan, doll_info, self.portraits, self.plans)
+                item.setSizeHint(QSize(widget.minimumSizeHint().width(), max(140, widget.sizeHint().height())))
+                self.plans.addItem(item)
+                self.plans.setItemWidget(item, widget)
+                if pid == previous:
+                    selected = item
+            if self.plans.count():
+                self.plans.setCurrentItem(selected or self.plans.item(0))
+        finally:
+            self.plans.blockSignals(False)
+        self._plan_selected(self.plans.currentItem(), None)
         self._refresh_token = token
 
     def _plan_selected(self, current, _previous) -> None:
+        for item in (self.plans.item(i) for i in range(self.plans.count())):
+            widget = self.plans.itemWidget(item)
+            if widget is not None:
+                widget.set_selected(item == current)
         self.plan_id = (
             int(current.data(Qt.ItemDataRole.UserRole))
             if current is not None
@@ -243,14 +293,18 @@ class FormationPage(DeferredRefreshPage):
         )
         plan = self.svc.get(self.plan_id) if self.plan_id else None
         self._render_members(plan)
-        self._update_formation_actions(plan)
 
     def _update_formation_actions(self, plan: dict | None = None) -> None:
         if not hasattr(self, "add_members"):
             return
         if self.plan_id is None:
+            self.captured_game.setEnabled(False)
+            self.edit_loadouts.setEnabled(False)
             self.add_members.setEnabled(False)
             self.optimize.setEnabled(False)
+            self.integrated.setEnabled(False)
+            self.rename.setEnabled(False)
+            self.delete.setEnabled(False)
             self.skill_cycle_order.setEnabled(False)
             self.skill_cycle_overlay.setEnabled(False)
             self.share_cycle_action.setEnabled(False)
@@ -261,9 +315,14 @@ class FormationPage(DeferredRefreshPage):
                 plan = self.svc.get(self.plan_id)
             except Exception:
                 plan = None
+        self.captured_game.setEnabled(self.svc.captured_formation(self.plan_id) is not None)
         count = len((plan or {}).get("members", []))
+        self.edit_loadouts.setEnabled(count > 0)
         self.add_members.setEnabled(count < self.svc.MAX_MEMBERS)
         self.optimize.setEnabled(count > 0)
+        self.integrated.setEnabled(count > 0)
+        self.rename.setEnabled(plan is not None)
+        self.delete.setEnabled(plan is not None)
         self.skill_cycle_order.setEnabled(count > 0)
         self.skill_cycle_overlay.setEnabled(count > 0)
         self.share_cycle_action.setEnabled(count > 0)
@@ -297,7 +356,7 @@ class FormationPage(DeferredRefreshPage):
     def _member_level_text(self, member: dict) -> str:
         context = self._level_context_for_doll(int(member.get("doll_id") or 0))
         if context is None:
-            return "계산 레벨 · 캐릭터 기준 연결 안 됨"
+            return "계산 레벨 · 정보 없음"
         _key, actual, resolved, source = context
         return f"인형 Lv.{actual} · 리몰딩 계산 Lv.{resolved} ({source})"
 
@@ -318,7 +377,7 @@ class FormationPage(DeferredRefreshPage):
         value, accepted = QInputDialog.getInt(
             self,
             "인형별 계산 레벨",
-            f"{member.get('doll_name') or member.get('doll_id')}의 개별 계산 레벨을 지정하세요.\n"
+            f"{formation_doll_name(member.get('doll_name'), member.get('doll_id'), AppSettings().developer_mode())}의 개별 계산 레벨을 지정하세요.\n"
             f"현재 인형 레벨: Lv.{actual} (계산값과 별개)\n0 = 전역 계산 레벨 Lv.{self._global_level_override()} 사용",
             current,
             0,
@@ -348,9 +407,10 @@ class FormationPage(DeferredRefreshPage):
         resolver = self.catalog.resolver
         key = resolver.character_key_for_doll(doll_id)
         if not key:
-            return {"groups": [], "required": 0, "assigned": 0, "missing": 0}
+            return {"groups": [], "required": 0, "assigned": 0, "missing": 0, "reference_unavailable": True}
         pieces: list[dict] = []
-        for row in self.repo.remoldings_by_uids(list(member.get("remolding_uids") or [])):
+        uids = list(member.get("remolding_uids") or [])
+        for row in self.repo.remoldings_by_uids(uids):
             meta = remolding_meta(row)
             pieces.append({
                 "uid": str(row.get("uid") or ""),
@@ -359,9 +419,19 @@ class FormationPage(DeferredRefreshPage):
                 "primary_factor": meta.get("primary_factor"),
             })
         try:
-            return resolver.recommendation.equipped_piece_display(key, pieces)
+            summary = resolver.recommendation.equipped_piece_display(key, pieces)
         except ValueError:
-            return {"groups": [], "required": 0, "assigned": len(pieces), "missing": 0}
+            return {"groups": [], "required": 0, "assigned": 0, "missing": 0, "reference_unavailable": True}
+        unresolved = len(uids) - len(pieces)
+        if unresolved > 0:
+            summary["unresolved"] = unresolved
+            # Missing inventory rows have no confirmed family. Do not label
+            # any potentially affected required slot as definitely empty.
+            for group in summary["groups"]:
+                for piece in group["pieces"]:
+                    if piece.get("missing"):
+                        piece["unknown"] = True
+        return summary
 
     def _program_doll_meta(self, doll_entry: dict, doll_id: int) -> dict:
         raw = doll_entry.get("program_meta") if isinstance(doll_entry.get("program_meta"), dict) else None
@@ -457,7 +527,7 @@ class FormationPage(DeferredRefreshPage):
         if not member:
             return
         doll_id = int(member.get("doll_id") or 0)
-        name = str(self._doll_info().get(doll_id, {}).get("name") or member.get("doll_name") or doll_id)
+        name = formation_doll_name(self._doll_info().get(doll_id, {}).get("name") or member.get("doll_name"), doll_id, AppSettings().developer_mode())
         adapter = FormationSkillCycleAdapter(
             self.member_preferences, self.plan_id, position, doll_id
         )
@@ -534,7 +604,7 @@ class FormationPage(DeferredRefreshPage):
         summary_layout.setSpacing(8)
 
         summary_heading = QHBoxLayout()
-        summary_title = QLabel("장착할 리몰딩 6개")
+        summary_title = QLabel("장착 리몰딩")
         summary_title.setObjectName("SectionTitle")
         summary_heading.addWidget(summary_title)
         summary_heading.addStretch(1)
@@ -544,11 +614,15 @@ class FormationPage(DeferredRefreshPage):
         desired = dict(phenomenon.get("desired") or {})
         targets = list(visual.get("target_status") or [])
         met_targets = sum(1 for row in targets if row.get("met"))
+        stage_status = (
+            "미확인" if not phenomenon.get("requirements_known", True)
+            else "달성" if desired.get("active") else "미달"
+        )
         quick = QLabel(
             f"현상 {phenomenon.get('desired_stage') or '—'} · "
-            f"{'달성' if desired.get('active') else '미달'} · "
+            f"{stage_status} · "
             f"추천 목표 {met_targets}/{len(targets)} · "
-            f"Lv.{int(phenomenon.get('character_level') or 60)}/60"
+            f"코어 Lv.{int(phenomenon.get('character_level', 60))}/60 (계산)"
         )
         quick.setObjectName(
             "SuccessText" if desired.get("active") else "WarningText"
@@ -556,7 +630,7 @@ class FormationPage(DeferredRefreshPage):
         quick.setWordWrap(True)
         summary_layout.addWidget(quick)
 
-        piece_summary = RemoldingPieceSummaryWidget(columns=1)
+        piece_summary = RemoldingPieceSummaryWidget(columns=2)
         piece_summary.set_summary(dict(visual.get("piece_summary") or {}))
         summary_layout.addWidget(piece_summary, 1)
 
@@ -624,11 +698,8 @@ class FormationPage(DeferredRefreshPage):
             return
 
         factors = reference.remolding_rules().get("factor_names", {})
-        name = str(
-            (visual.get("character") or {}).get("nameKR")
-            or member.get("doll_name")
-            or member.get("doll_id")
-        )
+        name = formation_doll_name((visual.get("character") or {}).get("nameKR") or member.get("doll_name"),
+                                   member.get("doll_id"), AppSettings().developer_mode())
         doll_entry = self._doll_info().get(int(member["doll_id"]), {})
 
         dialog = ResultDialog(f"{name} · 장착 결과", self)
@@ -640,7 +711,7 @@ class FormationPage(DeferredRefreshPage):
         title_label = QLabel(name)
         title_label.setObjectName("PageTitle")
         title_host.addWidget(title_label)
-        subtitle = QLabel(f"제대 슬롯 {position} · 추천 패턴과 상세 결과")
+        subtitle = QLabel(f"제대 슬롯 {position}")
         subtitle.setObjectName("Muted")
         title_host.addWidget(subtitle)
         header_layout.addLayout(title_host, 1)
@@ -649,7 +720,7 @@ class FormationPage(DeferredRefreshPage):
         if level_context is not None:
             character_key, actual_level, _resolved_level, _source = level_context
             current_override = DollCharacterResolver(self.repo).character_level_override_for_key(character_key)
-            header_layout.addWidget(QLabel(f"인형 Lv.{actual_level}  ·  리몰딩 계산 Lv."))
+            header_layout.addWidget(QLabel(f"인형 Lv.{actual_level} · 계산 Lv."))
             individual_level = QSpinBox()
             individual_level.setRange(0, 60)
             individual_level.setSpecialValueText("전역")
@@ -734,12 +805,37 @@ class FormationPage(DeferredRefreshPage):
         self.request_refresh()
 
     def _import_game(self) -> None:
-        dialog = GameFormationImportDialog(self.repo, self)
+        try:
+            dialog = GameFormationImportDialog(self.repo, self)
+        except Exception as exc:
+            show_error(self, '게임 제대 조회 실패', str(exc))
+            return
         if not dialog.exec() or dialog.imported_plan_id is None:
             return
         self.plan_id = int(dialog.imported_plan_id)
         self._refresh_token = None
         self.request_refresh()
+
+    def _edit_loadouts(self) -> None:
+        if self.plan_id is None:
+            return
+        from ..dialogs.formation_loadouts import FormationLoadoutDialog
+        try:
+            if FormationLoadoutDialog(self.repo, self.plan_id, self).exec():
+                self._refresh_token = None
+                self.request_refresh()
+        except Exception as exc:
+            show_error(self, '장비 편집 실패', str(exc))
+
+    def _show_captured_game(self) -> None:
+        if self.plan_id is None:
+            return
+        try:
+            observation = self.svc.captured_formation(self.plan_id)
+            if observation is not None:
+                show_saved_formation(observation, self)
+        except Exception as exc:
+            show_error(self, '저장 장비·전술 조회 실패', str(exc))
 
     def _delete(self) -> None:
         if not self.plan_id:
@@ -837,7 +933,7 @@ class FormationPage(DeferredRefreshPage):
             rows.append({
                 "position": position,
                 "doll_id": doll_id,
-                "name": str(info.get("name") or member.get("doll_name") or doll_id),
+                "name": formation_doll_name(info.get("name") or member.get("doll_name"), doll_id, AppSettings().developer_mode()),
                 "element_type": str(info.get("element_type") or ""),
                 "actions": list(self.member_preferences.skill_actions(self.plan_id, position, doll_id)),
             })
@@ -1069,6 +1165,20 @@ class FormationPage(DeferredRefreshPage):
     def _forget_skill_cycle_overlay(self, overlay: FormationSkillCycleOverlayWindow) -> None:
         if self._skill_cycle_overlay is overlay:
             self._skill_cycle_overlay = None
+
+    def _integrated_recommendation(self) -> None:
+        if self.plan_id is None:
+            return
+        try:
+            plan = self.svc.get(self.plan_id)
+            entries = formation_priority_entries(self.repo, plan)
+            order = self.allocation_priorities.formation_order(
+                self.plan_id, [str(entry["character_key"]) for entry in entries])
+            if open_integrated_recommendation(self.repo, self.plan_id, order, self,
+                                              global_level_override=self._global_level_override()):
+                self.request_refresh()
+        except Exception as exc:
+            show_error(self, "통합 추천 실패", exc)
 
     def _optimize(self) -> None:
         if not self.plan_id:

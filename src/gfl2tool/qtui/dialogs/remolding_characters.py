@@ -20,6 +20,9 @@ from ... import reference
 from ...repository import Repository
 from ...services.remolding_recommendation import RemoldingRecommendationService
 from ..theme import FACTOR_ORDER
+from ..data import OwnedDollCatalog
+from ..images import shared_portrait_loader
+from .doll_picker import DollPickerDialog
 from ..widgets import dialog_layout, show_error
 
 
@@ -39,11 +42,9 @@ class DummyCharactersDialog(QDialog):
         self.element_names = rules.get("element_names", {})
 
         self.setWindowTitle("캐릭터 장착칸 · 더미")
-        self.resize(820, 690)
-        self.setMinimumSize(720, 580)
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
 
-        root = dialog_layout(self)
+        root = dialog_layout(self, preferred=(820, 690), minimum=(720, 580))
         self._build_character_selector(root)
         self._build_profile_form(root)
         self._build_slot_grid(root)
@@ -56,7 +57,22 @@ class DummyCharactersDialog(QDialog):
         top.addWidget(QLabel("편집 대상"))
         self.combo = QComboBox()
         top.addWidget(self.combo, 1)
+        picker = QPushButton("인형 카드로 선택")
+        picker.clicked.connect(self._pick_character)
+        top.addWidget(picker)
         root.addLayout(top)
+
+    def _pick_character(self):
+        dialog = DollPickerDialog(self.repo, OwnedDollCatalog(self.repo), shared_portrait_loader(self),
+                                  parent=self, include_unowned=True)
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.result_entries:
+            return
+        key = dialog.result_entries[0].get("character_key")
+        index = self.combo.findData(key)
+        if index >= 0:
+            self.combo.setCurrentIndex(index)
+        else:
+            QMessageBox.information(self, "인형 선택", "이 인형의 리몰딩 규칙이 아직 등록되지 않았습니다.")
 
     def _build_profile_form(self, root) -> None:
         form = QFormLayout()
@@ -68,6 +84,7 @@ class DummyCharactersDialog(QDialog):
         )
 
         self.element = QComboBox()
+        self.element.addItem("미확인")
         self.element.addItems([str(value) for value in self.element_names.values()])
 
         self.shape = QComboBox()
@@ -224,7 +241,7 @@ class DummyCharactersDialog(QDialog):
         return (
             counts,
             role_map.get(self.role.currentText(), "sentinel"),
-            element_map.get(self.element.currentText(), "physical"),
+            element_map.get(self.element.currentText(), ""),
             tags,
             self.level.value(),
         )

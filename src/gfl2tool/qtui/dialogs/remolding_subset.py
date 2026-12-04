@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -19,19 +20,19 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSplitter,
+    QProgressBar,
     QTableView,
     QVBoxLayout,
     QWidget,
 )
 
 from ... import reference
-from ...atomic_io import atomic_write_json
 from ...repository import Repository
 from ...services.doll_categories import DollCategoryStore
 from ...services.remolding_allocation_priority import RemoldingAllocationPriorityStore
 from ..images import PortraitLoader
 from ..jobs.revision import result_is_current
-from ..jobs.remolding_optimizer import allocate_owned_remoldings
+from ..jobs.remolding_optimizer import allocate_owned_remoldings, remolding_progress_state, write_allocation_archive
 from .category_assign import DollCategoryAssignDialog
 from .remolding_priority import RemoldingAllocationPriorityDialog
 from ..models import (
@@ -52,7 +53,7 @@ from ..widgets import (
     replace_table_model,
     show_error,
 )
-from ..workers import run_cancellable_worker
+from ..workers import run_cancellable_progress_worker
 
 
 class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
@@ -76,16 +77,15 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
         self.category_store = DollCategoryStore(repo.path.parent)
         self.priority_store = RemoldingAllocationPriorityStore(repo.path.parent)
         self.result: dict | None = None
+        self._result_token = None
         self.character_level_override = max(0, min(60, int(character_level_override)))
         self._job_active = False
         self._job_handle = None
 
         self.setWindowTitle("선택 캐릭터 리몰딩 자동 배치")
-        self.resize(1240, 820)
-        self.setMinimumSize(980, 680)
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
 
-        root = dialog_layout(self)
+        root = dialog_layout(self, preferred=(1240, 820), minimum=(980, 680))
         self._build_toolbar(root)
         self._build_content(root)
         self._build_actions(root)
@@ -135,6 +135,9 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
         self.status = QLabel("계산할 캐릭터를 카드에서 선택하세요.")
         self.status.setObjectName("Muted")
         right_layout.addWidget(self.status)
+        self.progress = QProgressBar()
+        self.progress.hide()
+        right_layout.addWidget(self.progress)
 
         selected_title = QLabel("선택 인형")
         selected_title.setObjectName("SectionTitle")
@@ -178,7 +181,16 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
         self.priority_btn.setToolTip("현재 선택한 인형끼리 좋은 리몰딩을 먼저 배정받을 순서를 정합니다.")
         self.export = QPushButton("결과 JSON 저장")
         self.export.setEnabled(False)
+        self.cancel_btn = QPushButton("취소")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self.cancel_active_job)
+        self.search_mode = QComboBox()
+        for label, mode in [('빠르게 (휴리스틱)', 'fast'), ('자동 최적화', 'auto'), ('정확 (증명 필수)', 'exact')]:
+            self.search_mode.addItem(label, mode)
+        self.search_mode.setCurrentIndex(1)
+        actions.addWidget(self.search_mode)
         actions.addWidget(self.calc)
+        actions.addWidget(self.cancel_btn)
         actions.addWidget(self.priority_btn)
         actions.addWidget(self.export)
         actions.addStretch(1)
@@ -280,6 +292,7 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
                 "character_key": key,
                 "name": str(self._entry_for_key(key).get("name") or key),
                 "subtitle": str(self._entry_for_key(key).get("element_label") or ""),
+                "portrait_path": str(self._entry_for_key(key).get("portrait_path") or ""),
             }
             for key in keys
         ]
@@ -297,14 +310,16 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
         except Exception as exc:
             show_error(self, "배치 우선순위 저장 실패", exc)
             return
+        self._clear_result()
         self._update_selected_preview()
         ordered = self._ordered_selected_keys()
         first = str(self._entry_for_key(ordered[0]).get("name") or ordered[0]) if ordered else "—"
         self.status.setText(f"선택 {len(ordered)}명 · 현재 1순위 {first} · 계산 시 이 순서를 반영합니다.")
 
     def _selection_changed(self, _selected=None, _deselected=None) -> None:
+        self._clear_result()
         keys = self._selected_keys()
-        self.priority_btn.setEnabled(len(keys) >= 2)
+        self.priority_btn.setEnabled(not self._job_active and len(keys) >= 2)
         if keys:
             ordered = self.priority_store.global_order(keys)
             first = str(self._entry_for_key(ordered[0]).get("name") or ordered[0]) if ordered else "—"
@@ -355,46 +370,98 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
         ):
             self._update_selected_preview()
 
+    def _clear_result(self) -> None:
+        self.result = None
+        self._result_token = None
+        self.export.setEnabled(False)
+        replace_table_model(self.table, None)
+        self.detail.clear()
+
+    def cancel_active_job(self) -> bool:
+        if not super().cancel_active_job():
+            return False
+        self.cancel_btn.setEnabled(False)
+        self.status.setText("취소 요청됨")
+        return True
+
+    def _set_selection_enabled(self, enabled: bool) -> None:
+        for widget in (self.view, self.search, self.category_filter, self.assign_category,
+                       self.remove_category, self.select_all, self.clear):
+            widget.setEnabled(enabled)
+        self.remove_category.setEnabled(enabled and bool(self.category_filter.currentData()))
+        self.priority_btn.setEnabled(enabled and len(self._selected_keys()) >= 2)
+        self.search_mode.setEnabled(enabled)
+
     def _calculate(self) -> None:
+        if self._job_active:
+            return
         keys = self._ordered_selected_keys()
         if not keys:
-            QMessageBox.information(
-                self,
-                "선택 자동 배치",
-                "한 명 이상 선택하세요.",
-            )
+            QMessageBox.information(self, "선택 자동 배치", "한 명 이상 선택하세요.")
             return
-
+        database = str(self.repo_path)
+        request_token = self.repo.state_token()
+        level = self.character_level_override
+        mode = self.search_mode.currentData()
+        self._clear_result()
         self._job_active = True
         self.calc.set_busy(True, "계산 중…")
         self.close_btn.setEnabled(False)
-        self.export.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
+        self._set_selection_enabled(False)
         self.status.setText(f"{len(keys)}명 계산 중…")
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        try:
+            self._job_handle = run_cancellable_progress_worker(
+                self.pool,
+                lambda progress, should_cancel: allocate_owned_remoldings(
+                    database, keys, request_token, should_cancel,
+                    character_level_override=level, character_priority_order=keys, search_mode=mode,
+                    on_progress=lambda event: progress(json.dumps(event, ensure_ascii=False)),
+                ),
+                on_progress=self._job_progress,
+                on_result=self._allocation_ready,
+                on_error=self._job_error,
+                on_finished=self._finish_job,
+            )
+        except Exception as exc:
+            self._job_error(str(exc))
+            self._finish_job()
 
-        database = str(self.repo_path)
-        request_token = self.repo.state_token()
-        self._job_handle = run_cancellable_worker(
-            self.pool,
-            lambda should_cancel: allocate_owned_remoldings(
-                database,
-                keys,
-                request_token,
-                should_cancel,
-                character_level_override=self.character_level_override,
-                character_priority_order=keys,
-            ),
-            on_result=self._allocation_ready,
-            on_error=lambda error: show_error(self, "배치 계산 실패", error),
-            on_finished=self._finish_job,
-        )
+    def _job_progress(self, raw):
+        if self._job_handle is None or self._job_handle.cancelled:
+            return
+        try:
+            detail, total, done = remolding_progress_state(json.loads(raw))
+            self.status.setText(detail)
+            self.progress.setRange(0, total)
+            self.progress.setValue(done)
+            self.progress.setFormat("현재 단계 %p%" if total else "단계 진행 중 · 전체 진행률 미산정")
+        except (ValueError, TypeError, AttributeError):
+            return
+
+    def _job_error(self, error: str) -> None:
+        if self._job_handle is not None and self._job_handle.cancelled:
+            return
+        self.status.setText("계산 실패")
+        show_error(self, "배치 계산 실패", error)
 
     def _finish_job(self) -> None:
+        if self._job_handle is not None and self._job_handle.cancelled:
+            self._clear_result()
+            self.status.setText("계산 취소")
         self._job_handle = None
         self._job_active = False
+        self.progress.hide()
         self.calc.set_busy(False)
         self.close_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
+        self._set_selection_enabled(True)
 
     def _allocation_ready(self, payload) -> None:
+        if self._job_handle is None or self._job_handle.cancelled:
+            return
         request_token, worker_start, worker_end, result = payload
         if not result_is_current(
             request_token,
@@ -406,6 +473,7 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
                 "계산 중 보유 데이터가 변경되었습니다. 다시 계산하세요."
             )
             return
+        self._result_token = request_token
         self._show_result(result)
 
     def _show_result(self, result: dict) -> None:
@@ -437,7 +505,7 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
                     "score_text": f"{score:,.0f}",
                     "phenomenon": (
                         f"{phenomenon.get('desired_stage', '—')} "
-                        f"{'✓' if desired.get('active') else '미달'}"
+                        f"{'미확인' if not phenomenon.get('requirements_known', True) else '✓' if desired.get('active') else '미달'}"
                     ),
                     "target": f"{sum(1 for item in target if item.get('met'))}/{len(target)}",
                 }
@@ -461,7 +529,9 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
         self.status.setText(
             f"{result.get('characters', 0)}명 · "
             f"총점 {float(result.get('total_score') or 0):,.0f} · "
-            f"미배치 슬롯 {int(result.get('missing_slots') or 0)}"
+            f"미배치 슬롯 {int(result.get('missing_slots') or 0)} · "
+            + ("최적해 확인" if result.get("solver", {}).get("optimal") else "최적해 미보장")
+            + " · 행을 더블클릭하면 자세히 볼 수 있습니다."
         )
         self.export.setEnabled(True)
         if model.rowCount():
@@ -539,4 +609,11 @@ class SubsetAllocationDialog(CancellableJobDialogMixin, QDialog):
             "JSON (*.json)",
         )
         if path:
-            atomic_write_json(path, self.result, ensure_ascii=False, indent=2)
+            if self._result_token != self.repo.state_token():
+                self._clear_result()
+                self.status.setText("보유 데이터 변경 · 다시 계산하세요.")
+                return
+            try:
+                write_allocation_archive(path, self.result)
+            except (OSError, ValueError, TypeError) as exc:
+                show_error(self, '배치 결과 저장 실패', exc)

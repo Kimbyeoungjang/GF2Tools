@@ -96,3 +96,161 @@ def test_release_zip_timestamp_is_reproducible_but_changes_between_versions():
     current = packager.package_version()
     assert packager._release_zip_datetime(current) == packager._release_zip_datetime(current)
     assert packager._release_zip_datetime(current) != packager._release_zip_datetime("0.52.0")
+
+
+def test_release_test_batches_cover_every_file_and_continue_after_failure(tmp_path, monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+
+    packager = _load_packager()
+    monkeypatch.setattr(packager, "ROOT", tmp_path)
+    test_dir = tmp_path / "tests"
+    test_dir.mkdir()
+    paths = ["test_a.py", "test_b.py", "test_c.py", "z_test.py"]
+    for name in paths:
+        (test_dir / name).touch()
+    (test_dir / "helper.py").touch()
+    (test_dir / "test_groups.json").write_text('{"account":["test_a.py","test_b.py"],"release":["test_c.py","z_test.py"]}')
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(returncode=1 if len(calls) == 2 else 0)
+
+    monkeypatch.setattr(packager.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match=r"\(1, 1\)"):
+        packager.run_tests(shard_size=2)
+    assert calls[0][1]["check"] is True
+    assert len(calls) == 3
+    assert [file for cmd, _ in calls[1:] for file in cmd if file.startswith("tests/")] == [
+        f"tests/{name}" for name in paths
+    ]
+    for cmd, kwargs in calls[1:]:
+        assert "--assert=plain" in cmd and cmd[cmd.index("-W") + 1] == "error"
+        assert kwargs["env"]["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"
+        assert kwargs["check"] is False
+
+
+def test_coverage_batches_use_isolated_data_and_combine_only_success(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+
+    packager = _load_packager()
+    root = tmp_path / 'source'
+    (root / 'tests').mkdir(parents=True)
+    for name in ('test_a.py', 'test_b.py'):
+        (root / 'tests' / name).touch()
+    (root / 'tests/test_groups.json').write_text('{"release":["test_a.py","test_b.py"]}')
+    monkeypatch.setattr(packager, 'ROOT', root)
+    calls = []
+    fail = False
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(returncode=int(fail and 'pytest' in command))
+
+    monkeypatch.setattr(packager.subprocess, 'run', run)
+    report = tmp_path / 'coverage.json'
+    packager.run_tests(shard_size=1, coverage_report=report)
+    assert len(calls) == 5
+    for cmd, kwargs in calls[1:3]:
+        assert cmd[2:8] == ['coverage', 'run', '--parallel-mode', '--branch', '--source=src', '-m']
+        assert kwargs['env']['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] == '1'
+    assert calls[1][1]['env']['COVERAGE_FILE'] == calls[4][1]['env']['COVERAGE_FILE']
+    assert calls[3][0][-2:] == ['coverage', 'combine']
+    assert calls[4][0][-3:] == ['json', '-o', str(report)]
+    calls.clear()
+    fail = True
+    with pytest.raises(RuntimeError, match='Release test batches failed'):
+        packager.run_tests(shard_size=1, coverage_report=report)
+    assert len(calls) == 3
+    with pytest.raises(ValueError, match='outside'):
+        packager.run_tests(coverage_report=root / 'coverage.json')
+
+
+def test_failed_staging_preserves_previous_release(tmp_path):
+    import pytest
+    packager = _load_packager()
+    names = ('archive.zip', 'archive.sha256', 'archive.release.json')
+    for name in names:
+        (tmp_path / name).write_bytes(b'old')
+
+    def prepare(stage):
+        (stage / names[0]).write_bytes(b'new')
+        raise OSError('disk full')
+
+    with pytest.raises(OSError, match='disk full'):
+        packager.stage_release(tmp_path, names, prepare)
+    assert all((tmp_path / name).read_bytes() == b'old' for name in names)
+    assert not list(tmp_path.glob('.gfl2-release-*'))
+
+
+def test_publication_failure_restores_previous_release(tmp_path, monkeypatch):
+    import pytest
+    packager = _load_packager()
+    names = ('archive.zip', 'archive.sha256', 'archive.release.json')
+    for name in names[:2]:
+        (tmp_path / name).write_bytes(b'old')
+    original_replace = Path.replace
+
+    def fail_replace(self, target):
+        if self.name == names[1] and self.parent.name.startswith('.gfl2-release-'):
+            raise PermissionError('locked')
+        return original_replace(self, target)
+
+    def prepare(stage):
+        for name in names:
+            (stage / name).write_bytes(b'new')
+
+    monkeypatch.setattr(Path, 'replace', fail_replace)
+    with pytest.raises(PermissionError, match='locked'):
+        packager.stage_release(tmp_path, names, prepare)
+    assert all((tmp_path / name).read_bytes() == b'old' for name in names[:2])
+    assert not (tmp_path / names[2]).exists()
+    assert not list(tmp_path.glob('.gfl2-release-*'))
+
+
+def test_archive_verifier_rejects_changed_payload_and_extra_member(tmp_path):
+    import pytest
+    packager = _load_packager()
+    archive = tmp_path / 'test.zip'
+    hashes = {'main.py': hashlib.sha256(b'original').hexdigest()}
+    manifest = json.dumps({'files': hashes})
+    with zipfile.ZipFile(archive, 'w') as zf:
+        zf.writestr('main.py', b'changed')
+        zf.writestr('manifest.json', manifest)
+    with pytest.raises(RuntimeError, match='hash mismatch'):
+        packager.verify_archive(archive, {'main.py', 'manifest.json'}, 'manifest.json', hashes)
+    with zipfile.ZipFile(archive, 'a') as zf:
+        zf.writestr('extra', b'!')
+    with pytest.raises(RuntimeError, match='member set mismatch'):
+        packager.verify_archive(archive, {'main.py', 'manifest.json'}, 'manifest.json', hashes)
+
+
+def test_source_manifest_tracks_build_and_diagnostic_wrappers():
+    packager = _load_packager()
+    payload = json.loads(packager.source_manifest(packager.package_version(), packager.release_files()))
+    for name in ('build_release.bat', 'diagnose_python.bat'):
+        assert payload['files'][name] == hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
+
+
+def test_release_inventory_requires_explicit_review_of_new_python_files(tmp_path, monkeypatch):
+    import pytest
+    packager = _load_packager()
+    monkeypatch.setattr(packager, "ROOT", tmp_path)
+    inventory = tmp_path / "tools/source_release_files.json"
+    inventory.parent.mkdir()
+    approved = ["tools/source_release_files.json"]
+    inventory.write_text(json.dumps(approved), encoding="utf-8")
+    for rel in ("src/gfl2tool/new_module.py", "tests/test_new_module.py"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("pass\n", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="Unreviewed Python source or test"):
+            packager.release_files()
+        approved.append(rel)
+        inventory.write_text(json.dumps(approved), encoding="utf-8")
+        assert path in packager.release_files()
+    # Local files outside the source/test trees remain excluded, not auto-added.
+    (tmp_path / "private.py").write_text("pass\n", encoding="utf-8")
+    assert tmp_path / "private.py" not in packager.release_files()

@@ -20,9 +20,7 @@ class DollImagePickerDialog(QDialog):
         self.result_path: Path | None = None
         self._requested = ""
         self.setWindowTitle(title)
-        self.resize(900, 720)
-        self.setMinimumSize(720, 560)
-        root = dialog_layout(self)
+        root = dialog_layout(self, preferred=(900, 720), minimum=(720, 560))
         root.addWidget(page_title(title))
 
         body = QHBoxLayout()

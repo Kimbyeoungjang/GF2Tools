@@ -9,7 +9,7 @@ from gfl2tool.services.remolding_csv import REMOLDING_CSV_FIELDS, export_remoldi
 def test_remolding_csv_matches_declared_interchange_stat_splitting(tmp_path):
     with Repository(tmp_path / "logger.db") as repo:
         repo.replace_remoldings([
-            Remolding("1851660852722159616", 985401, "c7 92 43 d2 a6 86 01", []),
+            Remolding("900000000000000010", 985401, "11 22 33 44 55 66 01", []),
             Remolding("42", 985401, "aa bb cc 01 dd ee ff 11 22 33", []),
         ])
         out = tmp_path / "gfl2logger_remoldings_test.csv"
@@ -21,10 +21,10 @@ def test_remolding_csv_matches_declared_interchange_stat_splitting(tmp_path):
         reader = csv.DictReader(handle)
         assert tuple(reader.fieldnames or ()) == REMOLDING_CSV_FIELDS
         rows = {row["uid"]: row for row in reader}
-    assert rows["U1851660852722159616"] == {
-        "uid": "U1851660852722159616",
-        "stat1": "c7 92 43",
-        "stat2": "d2 a6 86",
+    assert rows["U900000000000000010"] == {
+        "uid": "U900000000000000010",
+        "stat1": "11 22 33",
+        "stat2": "44 55 66",
         "stat3": "",
     }
     assert rows["U42"] == {

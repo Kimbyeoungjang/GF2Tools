@@ -19,10 +19,10 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QProgressDialog,
+    QSpinBox,
     QPushButton,
     QSplitter,
     QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -32,8 +32,13 @@ from ...tactic_image_import import (
     formation_board_indexes,
     reimport_tactic_region,
     suggested_board_indexes,
+    unit_initial_name_candidates,
 )
-from ...tactics import Tactic
+from ...tactic_board_correction import (
+    resize_detected_grid, correct_marker_geometry, markers_for_editor, first_available_marker_cell,
+    can_place_marker_without_overlap,
+)
+from ...tactics import MIN_GRID_EDGE, MAX_GRID_EDGE, MAX_MARKERS_PER_STEP, TacticMarker, Tactic
 from .. import theme
 from ..tactic_widgets import TacticGridWidget
 from ..widgets import dialog_layout, help_icon, section_panel, show_error
@@ -372,14 +377,43 @@ class TacticImageImportReviewDialog(QDialog):
         detected_box = QVBoxLayout()
         self.detected_title = QLabel("인식 결과 · 드래그로 위치 수정")
         self.detected_title.setObjectName("SectionTitle")
-        self.detected_preview = TacticGridWidget(self.result.tactic, editable=True, move_only=True)
+        self.detected_preview = TacticGridWidget(self.result.tactic, editable=True, move_only=True,
+                                                 resize_boss_handle=True)
         self.detected_preview.setMinimumSize(460, 420)
-        self.detected_preview.setToolTip("인형과 기타 엘리먼트를 마우스로 잡아 원하는 격자 칸으로 옮길 수 있습니다.")
+        self.detected_preview.setToolTip("드래그로 위치 이동 · 보스 사각형의 오른쪽 아래 핸들을 드래그해 크기 조절")
         self.detected_preview.modified.connect(self._detected_grid_modified)
         detected_box.addWidget(self.detected_title)
         detected_box.addWidget(self.detected_preview, 1)
         preview_row.addLayout(detected_box, 1)
         layout.addLayout(preview_row, 1)
+
+        # Correct OCR grid dimensions without running recognition again.
+        shape_row = QHBoxLayout()
+        shape_row.addWidget(QLabel("격자 크기"))
+        self.grid_rows = QSpinBox()
+        self.grid_rows.setRange(MIN_GRID_EDGE, MAX_GRID_EDGE)
+        self.grid_rows.setMinimumWidth(70)
+        self.grid_rows.setToolTip("인식된 격자의 세로 칸 수")
+        shape_row.addWidget(QLabel("행"))
+        shape_row.addWidget(self.grid_rows)
+        self.grid_cols = QSpinBox()
+        self.grid_cols.setRange(MIN_GRID_EDGE, MAX_GRID_EDGE)
+        self.grid_cols.setMinimumWidth(70)
+        self.grid_cols.setToolTip("인식된 격자의 가로 칸 수")
+        shape_row.addWidget(QLabel("열"))
+        shape_row.addWidget(self.grid_cols)
+        self.square_grid = QCheckBox("정사각형 고정")
+        self.square_grid.setToolTip("행/열을 한 번에 바꿉니다. 예: 13×13 → 8×8")
+        self.square_grid.setChecked(True)
+        shape_row.addWidget(self.square_grid)
+        self.keep_layout = QCheckBox("비례 재배치")
+        self.keep_layout.setChecked(True)
+        self.keep_layout.setToolTip("좌표·보스 크기를 비례 조정하고, 겹치는 객체는 가까운 빈칸으로 이동합니다. 공간이 부족하면 취소합니다.")
+        shape_row.addWidget(self.keep_layout)
+        shape_row.addStretch(1)
+        self.grid_rows.valueChanged.connect(self._grid_size_edited)
+        self.grid_cols.valueChanged.connect(self._grid_size_edited)
+        layout.addLayout(shape_row)
 
         editor_heading = QHBoxLayout()
         editor_title = QLabel("OCR 결과 바로 수정")
@@ -391,18 +425,31 @@ class TacticImageImportReviewDialog(QDialog):
         editor_heading.addWidget(self.formation_check)
         layout.addLayout(editor_heading)
 
-        self.marker_table = QTableWidget(0, 3)
-        self.marker_table.setHorizontalHeaderLabels(["종류", "위치", "OCR 표기"])
+        self.marker_table = QTableWidget(0, 7)
+        self.marker_table.setHorizontalHeaderLabels(["종류", "행", "열", "가로", "세로", "표기", "삭제"])
         self.marker_table.verticalHeader().setVisible(False)
         self.marker_table.setAlternatingRowColors(True)
         self.marker_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
-        self.marker_table.setMinimumHeight(145)
-        self.marker_table.setMaximumHeight(210)
+        self.marker_table.setMinimumHeight(190)
+        self.marker_table.setMaximumHeight(290)
         header = self.marker_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        for column in (0, 1, 2, 3, 4, 6):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.marker_table)
+
+        add_row = QHBoxLayout()
+        add_row.addWidget(QLabel("누락된 객체 추가"))
+        self.add_marker_kind = QComboBox()
+        for title, kind in (("인형", "unit"), ("보스", "boss"), ("이동 불가", "blocked"),
+                            ("엄폐", "cover"), ("소환수", "summon"), ("기타", "custom")):
+            self.add_marker_kind.addItem(title, kind)
+        add_row.addWidget(self.add_marker_kind)
+        add_button = QPushButton("객체 추가")
+        add_button.clicked.connect(self._add_manual_marker)
+        add_row.addWidget(add_button)
+        add_row.addStretch(1)
+        layout.addLayout(add_row)
 
         cycle_label = QLabel("스킬 사이클 OCR · 직접 교정")
         cycle_label.setObjectName("Muted")
@@ -427,44 +474,155 @@ class TacticImageImportReviewDialog(QDialog):
 
     def _populate_ocr_editor(self, index: int) -> None:
         step = self.result.tactic.steps[index]
-        editable = [marker for marker in step.markers if marker.kind in {"unit", "summon", "custom"}]
+        rows, cols = self.result.tactic.grid_size(index)
+        self.grid_rows.blockSignals(True)
+        self.grid_cols.blockSignals(True)
+        self.grid_rows.setValue(rows)
+        self.grid_cols.setValue(cols)
+        self.grid_rows.blockSignals(False)
+        self.grid_cols.blockSignals(False)
         self.marker_table.setRowCount(0)
-        for row, marker in enumerate(editable):
+        self._marker_by_row = []
+        supported = {"unit", "summon", "custom", "boss", "blocked", "cover"}
+        for row, marker in enumerate(markers_for_editor(list(m for m in step.markers if m.kind in supported))):
             self.marker_table.insertRow(row)
+            self._marker_by_row.append(marker)
             kind_combo = QComboBox()
-            for label, kind in (("인형", "unit"), ("소환수 · 설치물", "summon"), ("기타", "custom")):
+            for label, kind in (("인형", "unit"), ("소환수", "summon"), ("기타", "custom"),
+                                ("보스", "boss"), ("이동 불가", "blocked"), ("엄폐", "cover")):
                 kind_combo.addItem(label, kind)
-            selected = kind_combo.findData(marker.kind)
-            kind_combo.setCurrentIndex(selected if selected >= 0 else 0)
+            kind_combo.setCurrentIndex(max(0, kind_combo.findData(marker.kind)))
             kind_combo.currentIndexChanged.connect(
-                lambda _value, target=marker, combo=kind_combo: self._marker_kind_edited(target, combo)
+                lambda _unused, target=marker, combo=kind_combo: self._marker_kind_edited(target, combo)
             )
             self.marker_table.setCellWidget(row, 0, kind_combo)
-
-            position = QTableWidgetItem(f"행 {marker.row + 1} · 열 {marker.col + 1}")
-            position.setFlags(position.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self.marker_table.setItem(row, 1, position)
-
-            label_edit = QLineEdit(marker.label or "?")
+            for column, value, limit in ((1, marker.row + 1, rows), (2, marker.col + 1, cols),
+                                         (3, marker.width, cols - marker.col),
+                                         (4, marker.height, rows - marker.row)):
+                spin = QSpinBox()
+                spin.setRange(1, max(1, limit))
+                spin.setValue(value)
+                spin.setMinimumWidth(62)
+                spin.valueChanged.connect(
+                    lambda _n, target=marker: self._marker_geometry_edited(target)
+                )
+                self.marker_table.setCellWidget(row, column, spin)
+            label_edit = QLineEdit(marker.label or "")
             label_edit.setMaxLength(24)
-            label_edit.setPlaceholderText("표기")
+            label_edit.setEnabled(marker.kind in {"unit", "summon", "custom"})
+            self._set_unit_name_hint(label_edit, marker)
             label_edit.textEdited.connect(
                 lambda text, target=marker: self._marker_label_edited(target, text)
             )
-            self.marker_table.setCellWidget(row, 2, label_edit)
+            self.marker_table.setCellWidget(row, 5, label_edit)
+            remove = QPushButton("삭제")
+            remove.clicked.connect(lambda _unused=False, target=marker: self._remove_manual_marker(target))
+            self.marker_table.setCellWidget(row, 6, remove)
 
         self.formation_check.blockSignals(True)
         self.formation_check.setChecked(index in self._formation)
         self.formation_check.blockSignals(False)
-
         self.cycle_edit.blockSignals(True)
         self.cycle_edit.setPlainText(step.cycle)
         self.cycle_edit.setEnabled(index not in self._formation)
-        if index in self._formation:
-            self.cycle_edit.setPlaceholderText("제대 배치 격자 · 스킬 사이클을 사용하지 않습니다.")
-        else:
-            self.cycle_edit.setPlaceholderText("OCR 결과를 바로 수정하세요. 사이클이 없으면 비워두면 됩니다.")
         self.cycle_edit.blockSignals(False)
+
+    def _grid_size_edited(self, _value: int) -> None:
+        index = self._current_board_index()
+        if index is None:
+            return
+        rows, cols = self.grid_rows.value(), self.grid_cols.value()
+        if self.square_grid.isChecked():
+            selected = self.sender()
+            size = cols if selected is self.grid_cols else rows
+            rows = cols = size
+            for spin in (self.grid_rows, self.grid_cols):
+                spin.blockSignals(True)
+                spin.setValue(size)
+                spin.blockSignals(False)
+        try:
+            resize_detected_grid(self.result.tactic.steps[index], rows, cols,
+                                 proportional=self.keep_layout.isChecked())
+        except ValueError as exc:
+            self._populate_ocr_editor(index)
+            QMessageBox.warning(self, "격자 크기 변경 불가", str(exc))
+            return
+        old = self.result.boards[index]
+        boards = list(self.result.boards)
+        boards[index] = type(old)(box=old.box, rows=rows, cols=cols,
+                                  confidence=old.confidence,
+                                  markers=tuple(self.result.tactic.steps[index].markers))
+        self.result = TacticImageImportResult(self.result.tactic, tuple(boards), self.result.warnings)
+        self._populate_ocr_editor(index)
+        self._refresh_edited_preview()
+
+    def _marker_geometry_edited(self, target: TacticMarker) -> None:
+        index = self._current_board_index()
+        if index is None:
+            return
+        step = self.result.tactic.steps[index]
+        rows, cols = self.result.tactic.grid_size(index)
+        for row in range(self.marker_table.rowCount()):
+            # The row widgets own a marker pointer so every change is unambiguous.
+            combo = self.marker_table.cellWidget(row, 0)
+            if combo is None or self._marker_by_row[row] is not target:
+                continue
+            row_spin = self.marker_table.cellWidget(row, 1)
+            col_spin = self.marker_table.cellWidget(row, 2)
+            width_spin = self.marker_table.cellWidget(row, 3)
+            height_spin = self.marker_table.cellWidget(row, 4)
+            requested = (row_spin.value()-1, col_spin.value()-1, width_spin.value(), height_spin.value())
+            previous = (target.row, target.col, target.width, target.height)
+            if not can_place_marker_without_overlap(
+                target, step, row=requested[0], col=requested[1],
+                width=requested[2], height=requested[3],
+            ):
+                for editor, value in zip((row_spin, col_spin, width_spin, height_spin), previous):
+                    editor.blockSignals(True)
+                    editor.setValue(value + (1 if editor in (row_spin, col_spin) else 0))
+                    editor.blockSignals(False)
+                return
+            correct_marker_geometry(target, rows, cols, row=requested[0], col=requested[1],
+                                    width=requested[2], height=requested[3])
+            # Keep the active spin boxes alive during their own valueChanged event.
+            for editor, maximum, number in ((width_spin, cols-target.col, target.width),
+                                            (height_spin, rows-target.row, target.height)):
+                editor.blockSignals(True)
+                editor.setMaximum(max(1, maximum))
+                editor.setValue(number)
+                editor.blockSignals(False)
+            self._refresh_edited_preview()
+            break
+
+    def _add_manual_marker(self) -> None:
+        index = self._current_board_index()
+        if index is None:
+            return
+        step = self.result.tactic.steps[index]
+        if len(step.markers) >= MAX_MARKERS_PER_STEP:
+            QMessageBox.warning(self, "객체 추가", "더 이상 객체를 추가할 수 없습니다.")
+            return
+        kind = str(self.add_marker_kind.currentData() or "unit")
+        location = first_available_marker_cell(step)
+        if location is None and kind not in {"cover", "arrow"}:
+            QMessageBox.warning(self, "객체 추가", "빈칸이 없습니다.")
+            return
+        r, c = location or (0, 0)
+        marker = TacticMarker(kind=kind, row=r, col=c,
+                              label="?" if kind == "unit" else "",
+                              edges="NESW" if kind == "cover" else "")
+        step.markers.append(marker)
+        self._populate_ocr_editor(index)
+        self._refresh_edited_preview()
+
+    def _remove_manual_marker(self, target: TacticMarker) -> None:
+        index = self._current_board_index()
+        if index is None:
+            return
+        step = self.result.tactic.steps[index]
+        step.markers = [marker for marker in step.markers if marker is not target]
+        self._populate_ocr_editor(index)
+        self._refresh_edited_preview()
 
     def _sync_step_names(self) -> None:
         combat_index = 0
@@ -491,13 +649,50 @@ class TacticImageImportReviewDialog(QDialog):
         self._update_board_detail(index)
 
     def _marker_kind_edited(self, marker, combo: QComboBox) -> None:
+        previous = marker.kind
         marker.kind = str(combo.currentData() or "unit")
+        index = self._current_board_index()
+        if index is not None:
+            step = self.result.tactic.steps[index]
+            if not can_place_marker_without_overlap(
+                marker, step, row=marker.row, col=marker.col,
+                width=marker.width, height=marker.height,
+            ):
+                marker.kind = previous
+                combo.blockSignals(True)
+                combo.setCurrentIndex(max(0, combo.findData(previous)))
+                combo.blockSignals(False)
+                return
         if marker.kind != "unit":
             marker.unit_key = ""
+        # Do not destroy and rebuild the combo box inside its own change event.
+        for row, existing in enumerate(self._marker_by_row):
+            if existing is marker:
+                label_edit = self.marker_table.cellWidget(row, 5)
+                if label_edit is not None:
+                    label_edit.setEnabled(marker.kind in {"unit", "summon", "custom"})
+                    self._set_unit_name_hint(label_edit, marker)
+                break
         self._refresh_edited_preview()
+
+    @staticmethod
+    def _set_unit_name_hint(editor: QLineEdit, marker: TacticMarker) -> None:
+        names = unit_initial_name_candidates(marker.label) if marker.kind == "unit" else ()
+        if names:
+            shortlist = ", ".join(names[:8])
+            more = f" 외 {len(names) - 8}명" if len(names) > 8 else ""
+            editor.setToolTip(f"후보: {shortlist}{more}")
+        else:
+            editor.setToolTip("")
 
     def _marker_label_edited(self, marker, text: str) -> None:
         marker.label = str(text or "")[:24] or "?"
+        for row, current in enumerate(self._marker_by_row):
+            if current is marker:
+                editor = self.marker_table.cellWidget(row, 5)
+                if editor is not None:
+                    self._set_unit_name_hint(editor, marker)
+                break
         self._refresh_edited_preview()
 
     def _cycle_edited(self) -> None:
@@ -518,6 +713,16 @@ class TacticImageImportReviewDialog(QDialog):
         index = self._current_board_index()
         if index is None:
             return
+        # The detector's frozen metadata must not retain stale marker geometry.
+        old = self.result.boards[index]
+        boards = list(self.result.boards)
+        step = self.result.tactic.steps[index]
+        rows, cols = self.result.tactic.grid_size(index)
+        boards[index] = type(old)(
+            box=old.box, rows=rows, cols=cols, confidence=old.confidence,
+            markers=tuple(TacticMarker(**marker.__dict__) for marker in step.markers),
+        )
+        self.result = TacticImageImportResult(self.result.tactic, tuple(boards), self.result.warnings)
         self._refresh_board_item(index)
         self._render_detected_preview(index)
         self._update_board_detail(index)
@@ -532,7 +737,7 @@ class TacticImageImportReviewDialog(QDialog):
 
     def _render_detected_preview(self, index: int) -> None:
         step_name = str(self.result.tactic.steps[index].name or f"후보 {index + 1}")
-        self.detected_title.setText(f"인식 결과 · {step_name} · 드래그로 위치 수정")
+        self.detected_title.setText(f"인식 결과 · {step_name} · 이동 / 보스 모서리 크기 조절")
         self.detected_preview.set_step_index(index)
         self.detected_preview.update()
 

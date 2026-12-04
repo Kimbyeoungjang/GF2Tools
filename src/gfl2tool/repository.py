@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 from typing import Any, Iterable
 
 from .models import Doll, GameFormation, Remolding
 
 SCHEMA_ID = "gfl2-tools"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class SchemaMismatchError(RuntimeError):
@@ -32,6 +34,7 @@ SCHEMA_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     "remolding_option_overrides": ("character_key", "option_key", "score_adjustment", "state", "note", "updated_at"),
     "remolding_target_profiles": ("character_key", "targets_json", "explicit_empty", "updated_at"),
     "remolding_character_profiles": ("character_key", "display_name", "is_dummy", "doll_type", "element_type", "slot_counts_json", "tags_json", "level_override", "updated_at"),
+    "account_captures": ("id", "source_sha256", "source_schema", "imported_at", "core_fingerprint", "extension_json"),
 }
 
 
@@ -83,6 +86,19 @@ SCHEMA_DDL = """
 
 """ + RECOMMENDATION_TABLE_DDL
 
+# Version 2 is preserved byte-for-byte for preflight verification and migration.
+V2_SCHEMA_DDL = SCHEMA_DDL
+ACCOUNT_CAPTURE_DDL = """
+        CREATE TABLE IF NOT EXISTS account_captures (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          source_sha256 TEXT NOT NULL,
+          source_schema TEXT NOT NULL,
+          imported_at TEXT NOT NULL,
+          core_fingerprint TEXT NOT NULL,
+          extension_json TEXT NOT NULL);
+"""
+SCHEMA_DDL = V2_SCHEMA_DDL + ACCOUNT_CAPTURE_DDL
+
 
 def _normalize_schema_sql(value: object) -> str:
     return " ".join(str(value or "").split())
@@ -103,11 +119,11 @@ def _schema_contract(con: sqlite3.Connection) -> tuple[tuple[str, str, str, str]
     )
 
 
-@lru_cache(maxsize=1)
-def _expected_schema_contract() -> tuple[tuple[str, str, str, str], ...]:
+@lru_cache(maxsize=2)
+def _expected_schema_contract(version: int = SCHEMA_VERSION) -> tuple[tuple[str, str, str, str], ...]:
     con = sqlite3.connect(":memory:")
     try:
-        con.executescript(SCHEMA_DDL)
+        con.executescript(V2_SCHEMA_DDL if version == 2 else SCHEMA_DDL)
         return _schema_contract(con)
     finally:
         con.close()
@@ -122,16 +138,25 @@ class Repository:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         existed_before_open = self.path.is_file() and self.path.stat().st_size > 0
+        from .services.integrated_apply_recovery import journal_path, recover, recover_account, ACCOUNT_JOURNAL_NAME
+        if not existed_before_open and (journal_path(self.path).exists() or (self.path.parent / ACCOUNT_JOURNAL_NAME).exists()):
+            raise RuntimeError("저장 복구에 필요한 DB가 없습니다.")
         self.con = sqlite3.connect(self.path, timeout=5.0)
         self.con.row_factory = sqlite3.Row
         self._savepoint_counter = 0
+        self.v35_read_cache = {}
         try:
+            initialized = False
             if existed_before_open:
                 self._migrate_supported_schema()
-                self._require_current_schema()
+                self._migrate_v2_to_v3()
+                initialized = self._require_current_schema()
             self._configure_connection()
-            self.init_schema()
-        except Exception:
+            if not initialized:
+                self.init_schema()
+            recover(self)
+            recover_account(self)
+        except BaseException:
             self.con.close()
             raise
 
@@ -145,52 +170,92 @@ class Repository:
         self.con.execute("PRAGMA foreign_keys = ON")
         self.con.execute("PRAGMA temp_store = MEMORY")
 
-    def _migrate_supported_schema(self) -> None:
-        """Upgrade the v0.82 database to the offline-only schema.
-
-        The previous schema contained diagnostic-only tables that are no longer
-        part of the main application.  This one-way migration drops any tables
-        outside the current strict schema without reading or interpreting their
-        contents, then advances the schema version.
-        """
+    def _migration_version(self) -> str:
         try:
-            schema_id_row = self.con.execute(
-                "SELECT value FROM meta WHERE key='schema_id'"
-            ).fetchone()
-            version_row = self.con.execute(
-                "SELECT value FROM meta WHERE key='schema_version'"
-            ).fetchone()
+            schema_id = self.con.execute("SELECT value FROM meta WHERE key='schema_id'").fetchone()
+            version = self.con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
         except sqlite3.Error:
-            return
-        schema_id = str(schema_id_row[0]) if schema_id_row is not None else ""
+            return ""
+        return str(version[0]) if schema_id and str(schema_id[0]) == SCHEMA_ID and version else ""
+
+    def _save_migration_backup(self, suffix: str) -> Path:
+        """Preserve a complete SQLite snapshot, including committed WAL pages."""
+        original = self.path.with_name(self.path.name + suffix)
+        backup = original
+        count = 1
+        while backup.exists() or backup.is_symlink():
+            backup = original.with_name(f"{original.name}.{count}")
+            count += 1
+        # A unique temporary path avoids reusing an interrupted backup file.
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=".migration-", suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
         try:
-            version = int(version_row[0]) if version_row is not None else -1
-        except (TypeError, ValueError):
-            return
-        if schema_id != SCHEMA_ID or version != 1:
-            return
-        tables = {
-            str(row[0])
-            for row in self.con.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-            )
-        }
-        extras = sorted(tables - set(SCHEMA_TABLE_COLUMNS))
+            destination = sqlite3.connect(str(temporary))
+            try:
+                self.con.backup(destination)
+                if destination.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise SchemaMismatchError("마이그레이션 백업 무결성 확인에 실패했습니다.")
+            finally:
+                destination.close()
+            temporary.replace(backup)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return backup
+
+    def _commit_schema_migration(self, version: str, contract: tuple, extras: list[str], *, add_capture: bool) -> None:
+        # The backup must precede destructive operations. Detect writes by other
+        # connections between preflight/backup and the locked migration.
+        data_version = self.con.execute("PRAGMA data_version").fetchone()[0]
+        suffix = ".pre-v1.sqlite" if version == "1" else ".pre-v3.sqlite"
+        self._save_migration_backup(suffix)
         self.con.execute("BEGIN IMMEDIATE")
         try:
+            if (self.con.execute("PRAGMA data_version").fetchone()[0] != data_version
+                    or self._migration_version() != version or _schema_contract(self.con) != contract):
+                raise SchemaMismatchError("백업 중 DB가 변경되어 마이그레이션을 중단했습니다.")
             for table in extras:
                 quoted = table.replace('"', '""')
-                self.con.execute(f'DROP TABLE IF EXISTS "{quoted}"')
-            self.con.execute(
-                "UPDATE meta SET value=? WHERE key='schema_version'",
-                (str(SCHEMA_VERSION),),
-            )
+                self.con.execute(f'DROP TABLE "{quoted}"')
+            if add_capture:
+                self.con.execute(ACCOUNT_CAPTURE_DDL.strip())
+            self.con.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
+            # Validate the final schema before committing, never after destructive
+            # operations have already been committed.
+            self._require_current_schema()
             self.con.commit()
-        except Exception:
+        except BaseException:
             self.con.rollback()
             raise
 
-    def _require_current_schema(self) -> None:
+    def _migrate_supported_schema(self) -> None:
+        """Upgrade a recognized v1 core directly to v3 in one transaction.
+
+        Historical diagnostic tables are excluded from the active schema, but
+        their original bytes remain in a complete pre-migration backup. Unknown
+        core constraints, views and core triggers are rejected before mutation.
+        """
+        if self._migration_version() != "1":
+            return
+        contract = _schema_contract(self.con)
+        core_tables = set(SCHEMA_TABLE_COLUMNS)
+        extras = sorted(name for kind, name, _, _ in contract if kind == "table" and name not in core_tables)
+        projected = tuple(row for row in contract if not (row[0] in {"table", "index", "trigger"} and row[2] in extras))
+        has_capture = any(row[0] == "table" and row[1] == "account_captures" for row in projected)
+        expected = _expected_schema_contract(3 if has_capture else 2)
+        if projected != expected:
+            raise SchemaMismatchError("기존 v1 DB 구조가 기준과 달라 자동 업그레이드를 중단했습니다.")
+        self._commit_schema_migration("1", contract, extras, add_capture=not has_capture)
+
+    def _migrate_v2_to_v3(self) -> None:
+        """Verify and back up the exact v2 schema before adding v3."""
+        if self._migration_version() != "2":
+            return
+        contract = _schema_contract(self.con)
+        if contract != _expected_schema_contract(2):
+            raise SchemaMismatchError("기존 v2 DB 구조가 기준과 달라 자동 업그레이드를 중단했습니다.")
+        self._commit_schema_migration("2", contract, [], add_capture=True)
+
+    def _require_current_schema(self) -> bool:
         """Require an exact match with the current database schema contract."""
         tables = {
             str(row[0])
@@ -199,7 +264,7 @@ class Repository:
             )
         }
         if not tables:
-            return
+            return False
         if "meta" not in tables:
             raise SchemaMismatchError(
                 "현재 DB 스키마를 확인할 수 없습니다. 이 버전에서 생성한 새 DB를 사용하세요."
@@ -256,8 +321,10 @@ class Repository:
             raise SchemaMismatchError(
                 "현재 DB 제약조건/인덱스 구성이 기준 스키마와 다릅니다: " + detail
             )
+        return True
 
     def close(self) -> None:
+        self.v35_read_cache.clear()
         self.con.close()
 
     def __enter__(self):
@@ -267,7 +334,7 @@ class Repository:
         self.close()
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, immediate: bool = False):
         """Atomic write transaction with safe nesting via SQLite SAVEPOINTs."""
         if self.con.in_transaction:
             self._savepoint_counter += 1
@@ -276,17 +343,21 @@ class Repository:
             try:
                 yield
                 self.con.execute(f"RELEASE SAVEPOINT {name}")
-            except Exception:
-                self.con.execute(f"ROLLBACK TO SAVEPOINT {name}")
-                self.con.execute(f"RELEASE SAVEPOINT {name}")
+            except BaseException:
+                # SQLite RAISE(ROLLBACK) and certain I/O failures can abort the
+                # entire transaction, including this savepoint. Preserve the
+                # original exception rather than raising "no such savepoint".
+                if self.con.in_transaction:
+                    self.con.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                    self.con.execute(f"RELEASE SAVEPOINT {name}")
                 raise
             return
 
-        self.con.execute("BEGIN")
+        self.con.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         try:
             yield
             self.con.commit()
-        except Exception:
+        except BaseException:
             self.con.rollback()
             raise
 
@@ -359,8 +430,10 @@ class Repository:
         return external, local
 
     def _upsert(self, table: str, columns: list[str], key_columns: list[str], rows: Iterable[tuple[Any, ...]]) -> None:
-        rows = list(rows)
-        if not rows:
+        iterator = iter(rows)
+        try:
+            first = next(iterator)
+        except StopIteration:
             return
         placeholders = ",".join("?" for _ in columns)
         update_columns = [c for c in columns if c not in key_columns]
@@ -368,7 +441,7 @@ class Repository:
         update = ",".join(f"{c}=excluded.{c}" for c in update_columns)
         sql = f"INSERT INTO {table} ({','.join(columns)}) VALUES ({placeholders}) ON CONFLICT({conflict}) DO UPDATE SET {update}"
         with self.transaction():
-            self.con.executemany(sql, rows)
+            self.con.executemany(sql, chain((first,), iterator))
 
     def _replace(self, table: str, columns: list[str], rows: Iterable[tuple[Any, ...]]) -> None:
         placeholders = ",".join("?" for _ in columns)
@@ -381,19 +454,20 @@ class Repository:
         # Illustration/favorite are local user state. Account refreshes replace
         # the owned roster, but must not erase those preferences for dolls that
         # remain in the refreshed dataset.
-        local_state = {
-            int(row["doll_id"]): (row["illustration_path"], int(row["favorite"] or 0))
-            for row in self.con.execute("SELECT doll_id,illustration_path,favorite FROM dolls")
-        }
-        self._replace(
-            "dolls",
-            ["doll_id","name","level","rank","illustration_path","favorite","updated_at"],
-            ((
-                r.doll_id, r.name, r.level, r.rank,
-                r.illustration_path or local_state.get(int(r.doll_id), (None, 0))[0],
-                local_state.get(int(r.doll_id), (None, 0))[1], now,
-            ) for r in records),
-        )
+        with self.transaction(immediate=True):
+            local_state = {
+                int(row["doll_id"]): (row["illustration_path"], int(row["favorite"] or 0))
+                for row in self.con.execute("SELECT doll_id,illustration_path,favorite FROM dolls")
+            }
+            self._replace(
+                "dolls",
+                ["doll_id","name","level","rank","illustration_path","favorite","updated_at"],
+                ((
+                    r.doll_id, r.name, r.level, r.rank,
+                    r.illustration_path or local_state.get(int(r.doll_id), (None, 0))[0],
+                    local_state.get(int(r.doll_id), (None, 0))[1], now,
+                ) for r in records),
+            )
 
     def replace_remoldings(self, records: list[Remolding]) -> None:
         now = utc_now()
@@ -422,11 +496,12 @@ class Repository:
 
     def merge_dolls(self, records: list[Doll]) -> None:
         now = utc_now()
-        existing_images = {int(row["doll_id"]): row["illustration_path"] for row in self.con.execute("SELECT doll_id,illustration_path FROM dolls") if row["illustration_path"]}
-        self._upsert(
-            "dolls", ["doll_id","name","level","rank","illustration_path","updated_at"], ["doll_id"],
-            ((r.doll_id,r.name,r.level,r.rank,r.illustration_path or existing_images.get(int(r.doll_id)),now) for r in records),
-        )
+        with self.transaction(immediate=True):
+            existing_images = {int(row["doll_id"]): row["illustration_path"] for row in self.con.execute("SELECT doll_id,illustration_path FROM dolls") if row["illustration_path"]}
+            self._upsert(
+                "dolls", ["doll_id","name","level","rank","illustration_path","updated_at"], ["doll_id"],
+                ((r.doll_id,r.name,r.level,r.rank,r.illustration_path or existing_images.get(int(r.doll_id)),now) for r in records),
+            )
 
     def merge_remoldings(self, records: list[Remolding]) -> None:
         now = utc_now()
@@ -516,14 +591,15 @@ class Repository:
         unique = list(dict.fromkeys(ordered))
         found: dict[str, dict[str, Any]] = {}
         # Stay below SQLite's common 999-parameter limit even for imported data.
-        for start in range(0, len(unique), 900):
-            chunk = unique[start:start + 900]
-            placeholders = ",".join("?" for _ in chunk)
-            for row in self.con.execute(
-                f"SELECT uid,remolding_id,slots_json FROM remoldings WHERE uid IN ({placeholders})",
-                chunk,
-            ):
-                found[str(row["uid"])] = dict(row)
+        with self.read_transaction():
+            for start in range(0, len(unique), 900):
+                chunk = unique[start:start + 900]
+                placeholders = ",".join("?" for _ in chunk)
+                for row in self.con.execute(
+                    f"SELECT uid,remolding_id,slots_json FROM remoldings WHERE uid IN ({placeholders})",
+                    chunk,
+                ):
+                    found[str(row["uid"])] = dict(row)
         return [dict(found[uid]) for uid in ordered if uid in found]
 
     def set_doll_favorite(self, doll_id: int, favorite: bool) -> bool:
@@ -544,7 +620,7 @@ class Repository:
         allowed = {
             "dolls","remoldings","game_formations","formation_plans","formation_members",
             "remolding_patterns","remolding_pattern_slots","remolding_score_settings","remolding_option_overrides",
-            "remolding_target_profiles","remolding_character_profiles",
+            "remolding_target_profiles","remolding_character_profiles","account_captures",
         }
         if table not in allowed:
             raise ValueError(f"unknown table: {table}")
@@ -555,7 +631,8 @@ class Repository:
             """SELECT
                  (SELECT COUNT(*) FROM dolls) AS dolls,
                  (SELECT COUNT(*) FROM remoldings) AS remoldings,
-                 (SELECT COUNT(*) FROM game_formations) AS game_formations
+                 (SELECT COUNT(*) FROM game_formations) AS game_formations,
+                 (SELECT COUNT(*) FROM formation_plans) AS formation_plans
             """
         ).fetchone()
         return {key: int(row[key]) for key in row.keys()} if row is not None else {}

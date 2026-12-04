@@ -105,13 +105,17 @@ def exact_completion_options(remaining_points: int, *, limit: int = 4) -> list[t
     remaining = max(0, int(remaining_points))
     if not remaining:
         return [(0, 0, 0)]
-    candidates: list[tuple[int, int, int, int]] = []
-    max_count = math.ceil(remaining / NORMAL_POINTS) + 2
-    for great in range(max_count + 1):
-        for normal in range(max_count + 1):
-            gained = great * GREAT_POINTS + normal * NORMAL_POINTS
-            if gained < remaining:
-                continue
-            candidates.append((great + normal, gained - remaining, great, normal))
-    candidates.sort()
-    return [(great, normal, excess) for _count, excess, great, normal in candidates[: max(1, int(limit))]]
+    # Ordering is (total cooks, excess, great, normal). For a fixed
+    # total, replacing a normal success with a great one adds one point.
+    # Generate only the requested prefix instead of sorting a quadratic grid.
+    max_count = (remaining + NORMAL_POINTS - 1) // NORMAL_POINTS + 2
+    wanted = max(1, int(limit))
+    options: list[tuple[int, int, int]] = []
+    for count in range((remaining + GREAT_POINTS - 1) // GREAT_POINTS, 2 * max_count + 1):
+        first = max(0, count - max_count, remaining - count * NORMAL_POINTS)
+        last = min(count, max_count)
+        for great in range(first, last + 1):
+            options.append((great, count - great, count * NORMAL_POINTS + great - remaining))
+            if len(options) >= wanted:
+                return options
+    return options

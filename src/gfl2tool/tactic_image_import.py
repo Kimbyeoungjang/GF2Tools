@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 import re
 import subprocess
@@ -575,7 +574,7 @@ def _run_tesseract(
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
         temp_path = Path(handle.name)
     try:
-        image.save(temp_path, "PNG")
+        image.save(temp_path, "PNG", compress_level=1)
         command = [
             executable,
             str(temp_path),
@@ -1013,11 +1012,7 @@ def _normalize_unit_label(label: str) -> str:
     """Conservatively repair common one-syllable Hangul OCR vowel swaps."""
     if not label or not ("가" <= label <= "힣"):
         return label
-    initials = {
-        str(name).strip()[0]
-        for name in reference.bundled_doll_display_names().values()
-        if str(name).strip()
-    }
+    initials = _known_unit_initials()
     if label in initials:
         return label
     parts = _hangul_parts(label)
@@ -1050,20 +1045,40 @@ def _normalize_unit_label(label: str) -> str:
     return final_candidates[0] if len(final_candidates) == 1 else label
 
 
-@lru_cache(maxsize=1)
+def unit_initial_name_candidates(label: str) -> tuple[str, ...]:
+    """Show possible full Doll names for a one-character tactic glyph.
+
+    A tactic badge is not a Doll ID.  This helper intentionally only supplies
+    suggestions for the review tooltip; even a unique first syllable is never
+    written into a marker or used to assign an owned Doll automatically.
+    """
+    glyph = str(label or "").strip()
+    if len(glyph) != 1 or glyph in {"?", "*"}:
+        return ()
+    catalog = dict(reference.bundled_doll_display_names())
+    for doll_id, meta in reference.program_dolls().items():
+        display = str(meta.get("name_ko") or "").strip()
+        if display:
+            catalog.setdefault(int(doll_id), display)
+    names = {str(name).strip() for name in catalog.values()
+             if str(name).strip() and str(name).strip()[0].casefold() == glyph.casefold()}
+    return tuple(sorted(names))
+
+
 def _known_unit_initials() -> frozenset[str]:
-    return frozenset(
-        str(name).strip()[0]
-        for name in reference.bundled_doll_display_names().values()
-        if str(name).strip()
-    )
+    # The Table can be updated while the GUI is open. Do not cache the roster
+    # independently of reference.clear_caches(): new Doll initials must become
+    # available immediately after data sync, without restarting the process.
+    names = list(reference.bundled_doll_display_names().values())
+    names.extend(str(row.get("name_ko") or "") for row in reference.program_dolls().values())
+    return frozenset(name.strip()[0] for name in names if name.strip())
 
 
 def _run_single_cell_ocr(executable: str, image: Image.Image, *, psm: int) -> str:
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
         temp_path = Path(handle.name)
     try:
-        image.save(temp_path, "PNG")
+        image.save(temp_path, "PNG", compress_level=1)
         completed = subprocess.run(
             [
                 executable,
@@ -1137,7 +1152,7 @@ def _ocr_unit_cell(
     first = _run_single_cell_ocr(executable, prepared, psm=10)
     second = _run_single_cell_ocr(executable, prepared, psm=13)
     candidates = [label for label in (first, second) if label]
-    if first and second and first == second:
+    if first and second and first == second and (first in known or first == "*"):
         return first
 
     threshold_variants = (
@@ -1153,7 +1168,9 @@ def _ocr_unit_cell(
         return ""
     return max(
         set(candidates),
-        key=lambda label: (candidates.count(label), label in known, label == "*"),
+        # OCR subprocesses may disagree. Keep voting deterministic, so the
+        # same sheet cannot produce a different label on two identical runs.
+        key=lambda label: (candidates.count(label), label in known, label == "*", -candidates.index(label)),
     )
 
 
@@ -1163,7 +1180,7 @@ def _run_unit_board_tsv(
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
         temp_path = Path(handle.name)
     try:
-        image.save(temp_path, "PNG")
+        image.save(temp_path, "PNG", compress_level=1)
         completed = subprocess.run(
             [
                 executable, str(temp_path), "stdout", "-l", "kor+eng",
@@ -1237,7 +1254,9 @@ def _ocr_unit_board_labels(
     # so one noisy retry cannot overturn a decisive primary token by itself.
     known = _known_unit_initials()
     confident_known = sum(1 for label, conf, *_rest in primary if label in known and conf >= 72)
-    weak_primary = not primary or confident_known < 4 or any(conf < 55 for _label, conf, *_rest in primary)
+    expected_units = sum(marker.kind == "unit" for marker in board.markers)
+    weak_primary = (not primary or any(conf < 55 for _label, conf, *_rest in primary)
+                    or confident_known < min(4, max(1, expected_units)))
     if weak_primary:
         binary = board_crop.point(lambda value: 255 if value >= 188 else 0)
         add_votes(_run_unit_board_tsv(executable, binary, psm=6), weight=0.92)
@@ -1275,11 +1294,14 @@ def _refine_unit_labels_from_cycles(
         return boards
 
     refined: list[DetectedBoard] = []
+    known = _known_unit_initials()
     for board in boards:
         markers: list[TacticMarker] = []
         for raw in board.markers:
             marker = TacticMarker(**raw.__dict__)
-            if marker.kind == "unit" and marker.label not in reliable:
+            # Preserve valid Table initials even if another initial dominates
+            # the cycle text; some tactics switch characters between turns.
+            if marker.kind == "unit" and marker.label not in reliable and marker.label not in known:
                 parts = _hangul_parts(marker.label)
                 if parts is not None:
                     candidates = [
@@ -1297,7 +1319,7 @@ def _refine_unit_labels_from_cycles(
             present = {marker.label for marker in units if marker.label in reliable}
             unresolved = [marker for marker in units if marker.label not in reliable]
             missing = [label for label in reliable if label not in present]
-            if len(unresolved) == 1 and len(missing) == 1:
+            if len(unresolved) == 1 and len(missing) == 1 and unresolved[0].label not in known:
                 unresolved[0].label = missing[0]
         refined.append(
             DetectedBoard(
@@ -1334,6 +1356,7 @@ def _refine_unit_label_consensus(boards: tuple[DetectedBoard, ...]) -> tuple[Det
     if len(common) < min(4, typical):
         return boards
     common_set = set(common)
+    known = _known_unit_initials()
 
     refined: list[DetectedBoard] = []
     for board in boards:
@@ -1342,7 +1365,7 @@ def _refine_unit_label_consensus(boards: tuple[DetectedBoard, ...]) -> tuple[Det
         present = {marker.label for marker in units if marker.label in common_set}
         rare = [marker for marker in units if marker.label not in common_set]
         missing = [label for label in common if label not in present]
-        if len(rare) == 1 and len(missing) == 1:
+        if len(rare) == 1 and len(missing) == 1 and rare[0].label not in known:
             rare[0].label = missing[0]
         elif rare and not missing and len(units) > typical:
             # If the full repeated roster is already present, surplus glyphs
@@ -1350,6 +1373,9 @@ def _refine_unit_label_consensus(boards: tuple[DetectedBoard, ...]) -> tuple[Det
             # '*'). Preserve them as explicit summon objects instead of a fake
             # sixth doll or silently deleting tactical information.
             for marker in rare:
+                if marker.label in known:
+                    # A sixth *valid* Doll initial is not proof of a summon.
+                    continue
                 marker.kind = "summon"
                 marker.label = "*"
                 marker.unit_key = ""
@@ -1368,6 +1394,7 @@ def _refine_unit_label_consensus(boards: tuple[DetectedBoard, ...]) -> tuple[Det
 def detect_unit_labels(
     path: str | Path,
     boards: Iterable[DetectedBoard],
+    *, progress: Progress | None = None,
 ) -> tuple[tuple[DetectedBoard, ...], bool]:
     rows = tuple(boards)
     executable = _tesseract_executable()
@@ -1381,7 +1408,8 @@ def detect_unit_labels(
 
     resolved: list[DetectedBoard] = []
     known = _known_unit_initials()
-    for board in rows:
+    for board_index, board in enumerate(rows, 1):
+        _safe_progress(progress, f"2/5 · 인형 OCR {board_index}/{len(rows)}격자 · 남은 격자 {len(rows) - board_index}개")
         board_labels = _ocr_unit_board_labels(executable, source, board)
         markers: list[TacticMarker] = []
         for marker in board.markers:
@@ -1599,17 +1627,17 @@ def import_tactic_image(
     title: str | None = None,
     progress: Progress | None = None,
 ) -> TacticImageImportResult:
-    _safe_progress(progress, "격자 탐색 중…")
+    _safe_progress(progress, "1/5 · 격자 탐색 · 남은 단계 4")
     boards = detect_tactic_boards(path)
     if not boards:
         raise ValueError("격자 영역을 찾지 못했습니다. 격자 선이 선명한 원본 이미지를 사용해 주세요.")
     ignored_export_arrows = _contains_ignored_export_arrows(path, boards)
-    _safe_progress(progress, f"배치 OCR 중… ({len(boards)}개 격자)")
-    labeled_boards, unit_ocr_available = detect_unit_labels(path, boards)
+    _safe_progress(progress, f"2/5 · 인형 OCR · 총 {len(boards)}격자")
+    labeled_boards, unit_ocr_available = detect_unit_labels(path, boards, progress=progress)
     boards = list(labeled_boards)
     default_rows = boards[0].rows
     default_cols = boards[0].cols
-    _safe_progress(progress, "스킬 사이클 OCR 중…")
+    _safe_progress(progress, "3/5 · 스킬 사이클 OCR · 남은 단계 2")
     cycles, ocr_available = detect_skill_cycles(path, boards)
     # Cycle text is larger than grid initials and provides an independent OCR
     # vote. Apply it before the repeated-roster consensus so a board-star that
@@ -1619,6 +1647,7 @@ def import_tactic_image(
         for board in boards for marker in board.markers
         if marker.kind in {"unit", "summon"}
     )
+    _safe_progress(progress, "4/5 · 인식 결과 교차 검증 · 남은 단계 1")
     boards = list(_refine_unit_labels_from_cycles(tuple(boards), cycles))
     boards = list(_refine_unit_label_consensus(tuple(boards)))
     after_labels = tuple(
@@ -1683,5 +1712,5 @@ def import_tactic_image(
             "화살표는 가져오기 후 편집기에서 다시 지정해 주세요."
         )
     warnings.append("자동 인식된 엄폐 방향과 이동 불가 칸은 이미지 스타일에 따라 오검출될 수 있으므로 편집기에서 확인하세요.")
-    _safe_progress(progress, "인식 결과 정리 중…")
+    _safe_progress(progress, "5/5 · 인식 결과 정리 · 마무리 중")
     return TacticImageImportResult(tactic=tactic, boards=tuple(boards), warnings=tuple(warnings))

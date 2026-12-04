@@ -38,7 +38,7 @@ function Test-PythonCandidate {
 
     $resolved = Resolve-Executable $Executable
     if (-not $resolved) {
-        Write-Discovery("MISS  $Label :: $Executable $($PrefixArgs -join ' ')")
+        Write-Discovery("MISS  $Label")
         return $null
     }
 
@@ -48,7 +48,7 @@ function Test-PythonCandidate {
         $output = @(& $resolved @PrefixArgs -c $probe 2>$null)
         $rc = $LASTEXITCODE
     } catch {
-        Write-Discovery("FAIL  $Label :: $resolved $($PrefixArgs -join ' ') :: $($_.Exception.Message)")
+        Write-Discovery("FAIL  $Label :: $($_.Exception.GetType().Name)")
         return $null
     }
 
@@ -56,7 +56,7 @@ function Test-PythonCandidate {
         $realExe = [string]$output[0]
         $version = if ($output.Count -ge 2) { [string]$output[1] } else { '?' }
         $bits = if ($output.Count -ge 3) { [string]$output[2] } else { '?' }
-        Write-Discovery("OK    $Label :: $resolved $($PrefixArgs -join ' ') -> $realExe Python $version ${bits}-bit")
+        Write-Discovery("OK    $Label :: Python $version ${bits}-bit")
         # Once the probe succeeds, invoke the concrete interpreter reported by
         # sys.executable. This avoids depending on PATH or py.exe again later.
         $concreteExe = Resolve-Executable $realExe
@@ -72,7 +72,7 @@ function Test-PythonCandidate {
         }
     }
 
-    Write-Discovery("REJECT $Label :: $resolved $($PrefixArgs -join ' ') :: exit=$rc")
+    Write-Discovery("REJECT $Label :: exit=$rc")
     return $null
 }
 
@@ -164,9 +164,7 @@ $python = Find-SupportedPython
 try {
     @(
         "GFL2 Tools Python discovery $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
-        "User: $env:USERNAME",
         "PowerShell: $($PSVersionTable.PSVersion)",
-        "Project: $PSScriptRoot",
         ''
     ) + $script:Attempts | Set-Content -LiteralPath $DiscoveryLog -Encoding UTF8
 } catch {}

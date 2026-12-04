@@ -20,6 +20,9 @@ class DeferredRefreshPage(QWidget):
         super().__init__(parent)
         self._page_active = False
         self._refresh_queued = False
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.timeout.connect(self._dispatch_refresh)
 
     @property
     def page_active(self) -> bool:
@@ -34,13 +37,15 @@ class DeferredRefreshPage(QWidget):
                 self.on_activated()
             self.request_refresh()
         elif changed:
+            self._refresh_timer.stop()
+            self._refresh_queued = False
             self.on_deactivated()
 
     def request_refresh(self) -> None:
         if not self._page_active or self._refresh_queued:
             return
         self._refresh_queued = True
-        QTimer.singleShot(0, self._dispatch_refresh)
+        self._refresh_timer.start(0)
 
     def _dispatch_refresh(self) -> None:
         self._refresh_queued = False

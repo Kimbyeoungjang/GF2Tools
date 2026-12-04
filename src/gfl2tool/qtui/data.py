@@ -55,6 +55,7 @@ class OwnedDollCatalog:
         self._entry_by_doll_id: dict[int, dict[str, Any]] = {}
         self._resolver: DollCharacterResolver | None = None
         self._portrait_cache: dict[tuple[int, str], Path | None] = {}
+        self._gacha_cache: dict[int, Path | None] = {}
 
     def invalidate(self) -> None:
         self._token = None
@@ -62,28 +63,27 @@ class OwnedDollCatalog:
         self._entry_by_doll_id = {}
         self._resolver = None
         self._portrait_cache.clear()
+        self._gacha_cache.clear()
 
-    def _presentation_signature(self) -> tuple[Any, ...]:
+    def _presentation_signature(self, doll_rows, profile_rows) -> tuple[Any, ...]:
         dolls = tuple(
             (int(r.get("doll_id") or 0), str(r.get("name") or ""), int(r.get("level") or 0),
              int(r.get("rank") or 0), str(r.get("illustration_path") or ""), int(r.get("favorite") or 0),
              str(r.get("updated_at") or ""))
-            for r in self.repo.rows("dolls", order_by="doll_id")
+            for r in doll_rows
         )
         profiles = tuple(
             (str(r.get("character_key") or ""), str(r.get("display_name") or ""),
              str(r.get("doll_type") or ""), str(r.get("element_type") or ""),
              str(r.get("slot_counts_json") or ""), str(r.get("tags_json") or ""),
              r.get("level_override"), str(r.get("updated_at") or ""))
-            for r in self.repo.rows("remolding_character_profiles", order_by="character_key")
+            for r in profile_rows
         )
         return dolls, profiles
 
     @property
     def resolver(self) -> DollCharacterResolver:
-        token = self._presentation_signature()
-        if self._resolver is None or self._token != token:
-            self.entries()
+        self.entries()
         if self._resolver is None:
             raise RuntimeError("인형 표시 데이터 resolver를 초기화하지 못했습니다.")
         return self._resolver
@@ -92,10 +92,11 @@ class OwnedDollCatalog:
         return self.resolver.character_level_for_key(str(character_key))
 
     def entries(self) -> list[dict[str, Any]]:
-        token = self._presentation_signature()
+        stored_rows = self.repo.rows("dolls", order_by="doll_id")
+        profile_rows = self.repo.rows("remolding_character_profiles", order_by="character_key")
+        token = self._presentation_signature(stored_rows, profile_rows)
         if self._token == token and self._resolver is not None:
             return self._entries
-        stored_rows = self.repo.rows("dolls", order_by="favorite DESC, COALESCE(name,'~'), doll_id")
         raw_rows = expand_linked_owned_doll_rows(stored_rows)
         raw_rows.sort(
             key=lambda row: (
@@ -145,6 +146,10 @@ class OwnedDollCatalog:
                 str(out[-1]["name"]), str(did), str(out[-1]["factor_label"]), str(out[-1]["element_label"]),
             )).casefold()
             out[-1]["sort_key"] = (0 if out[-1]["favorite"] else 1, str(out[-1]["name"]).casefold(), did)
+        active_ids = {int(entry["doll_id"]) for entry in out}
+        active_portraits = {(int(entry["doll_id"]), str(entry["row"].get("illustration_path") or "")) for entry in out}
+        self._portrait_cache = {key: path for key, path in self._portrait_cache.items() if key in active_portraits}
+        self._gacha_cache = {did: path for did, path in self._gacha_cache.items() if did in active_ids}
         self._token = token
         self._entries = out
         self._entry_by_doll_id = {int(entry["doll_id"]): entry for entry in out}
@@ -170,7 +175,10 @@ class OwnedDollCatalog:
             if key not in self._portrait_cache:
                 self._portrait_cache[key] = resolve_portrait_path(self.repo, row)
             entry["portrait_path"] = self._portrait_cache[key]
-            entry["gacha_art_path"] = resolve_gacha_art_path(self.repo, int(entry.get("doll_id") or 0))
+            did = int(entry.get("doll_id") or 0)
+            if did not in self._gacha_cache:
+                self._gacha_cache[did] = resolve_gacha_art_path(self.repo, did)
+            entry["gacha_art_path"] = self._gacha_cache[did]
         return entries
 
     def all_reference_entries_with_portraits(self) -> list[dict[str, Any]]:
@@ -183,6 +191,10 @@ class OwnedDollCatalog:
         locations.
         """
         owned = {int(row.get("doll_id") or 0): dict(row) for row in self.entries_with_portraits()}
+        # entries_with_portraits() has already refreshed the resolver for this listing.
+        resolver = self._resolver
+        if resolver is None:
+            raise RuntimeError("인형 표시 데이터 resolver를 초기화하지 못했습니다.")
         factor_names = reference.remolding_rules().get("factor_names", {})
         element_names = reference.remolding_rules().get("element_names", {})
         display_names = reference.bundled_doll_display_names()
@@ -202,9 +214,9 @@ class OwnedDollCatalog:
                 entry["portrait_path"] = str(entry.get("portrait_path") or "")
                 entry["owned"] = True
             else:
-                key = self.resolver.character_key_for_doll(int(did))
+                key = resolver.character_key_for_doll(int(did))
                 try:
-                    char = self.resolver.recommendation.get_character(key) if key else None
+                    char = resolver.recommendation.get_character(key) if key else None
                 except ValueError:
                     char = None
                 program_meta = dict(program.get(int(did), {}) or {})
@@ -233,6 +245,9 @@ class OwnedDollCatalog:
                     "gacha_art_path": str(resolve_gacha_art_path(self.repo, int(did)) or ""),
                     "owned": False,
                 }
+            entry["roster_category"] = ("owned" if entry.get("owned") else
+                                        "upcoming" if (entry.get("program_meta") or {}).get("release_status") == "upcoming"
+                                        else "unowned")
             entry["search_text"] = " ".join((
                 str(entry.get("name") or ""), str(did),
                 str(entry.get("factor_label") or ""), str(entry.get("element_label") or ""),
@@ -282,6 +297,7 @@ def remolding_meta(row: dict[str, Any]) -> dict[str, Any]:
     factor_names = reference.remolding_rules().get("factor_names", {})
     major_names: list[str] = []
     major_keys: list[str] = []
+    major_levels: list[int] = []
     attrs: list[str] = []
     sub_attrs: list[str] = []
     factors: list[str] = []
@@ -298,6 +314,7 @@ def remolding_meta(row: dict[str, Any]) -> dict[str, Any]:
             factors.append(factor)
         if bool(option.get("isMajor")):
             major_names.append(name)
+            major_levels.append(contribution)
             major_keys.append(str(slot.get("option_key") or ""))
         else:
             sub_attrs.append(name + suffix)
@@ -324,6 +341,7 @@ def remolding_meta(row: dict[str, Any]) -> dict[str, Any]:
         "major_keys": major_keys,
         "main_option_key": major_keys[0] if major_keys else "",
         "main_option_name": major_names[0] if major_names else fallback,
+        "main_option_level": major_levels[0] if major_levels else 0,
         "sub_attributes": " / ".join(sub_attrs) or "—",
         "sub_factor_labels": sub_factor_labels,
         "levels": levels,

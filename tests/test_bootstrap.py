@@ -34,7 +34,7 @@ def test_bootstrap_version_matches_single_source_and_dynamic_pyproject():
 def test_bootstrap_runtime_prefix_changes_for_pyside6_dependency_generation():
     bootstrap = _load_bootstrap()
     # The current runtime generation must include the image dependencies used by the Qt UI.
-    assert bootstrap.RUNTIME_PREFIX == "env-v400"
+    assert bootstrap.RUNTIME_PREFIX == "env-v401"
     assert "PySide6" in inspect.getsource(bootstrap.verify_core)
     dependencies = bootstrap.project_requirements()
     selected = bootstrap.select_requirements(dependencies, ("pyside6-essentials",))
@@ -119,7 +119,7 @@ def test_unregistered_runtime_can_be_recovered_without_reinstall(monkeypatch, tm
     bootstrap = _load_bootstrap()
     runtime_root = tmp_path / ".gfl2_runtime"
     runtime_root.mkdir()
-    candidate = runtime_root / "env-v400-reusable"
+    candidate = runtime_root / f"{bootstrap.RUNTIME_PREFIX}-reusable"
     candidate.mkdir()
     fake_python = candidate / "python.exe"
     fake_python.write_bytes(b"")
@@ -240,7 +240,12 @@ def test_release_bytecode_cleanup_repairs_same_timestamp_same_size_overlay(monke
     init_file = package_dir / "__init__.py"
     version_file = package_dir / "_version.py"
     init_file.write_text("from ._version import __version__\n", encoding="utf-8")
-    stale_version = "0.0.0-RC0" if "RC" in bootstrap.APP_VERSION.upper() else "0.9.9"
+    # RC10 and later tags can have two-digit candidate numbers. The test
+    # must preserve the byte length to exercise timestamp-based stale bytecode.
+    stale_version = (
+        "0.0.0-RC" + "0" * (len(bootstrap.APP_VERSION) - len("0.0.0-RC"))
+        if "RC" in bootstrap.APP_VERSION.upper() else "0" * len(bootstrap.APP_VERSION)
+    )
     version_file.write_text(f'__version__ = "{stale_version}"\n', encoding="utf-8")
 
     fixed_timestamp = 315532800

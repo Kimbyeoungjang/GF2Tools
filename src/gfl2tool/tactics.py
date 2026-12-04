@@ -10,6 +10,10 @@ from uuid import uuid4
 
 from .arrow_labels import normalize_arrow_text
 from .atomic_io import atomic_write_json
+from .user_json import read_user_json
+from .services.data_operation_guard import exclusive_data_operation
+
+_UNCHECKED = object()
 
 TACTIC_SCHEMA = 1
 SHARE_PREFIX = "GFL2T:1:"
@@ -346,19 +350,35 @@ class TacticStore:
     """Small local JSON store kept next to the application's SQLite data."""
 
     def __init__(self, data_dir: str | Path):
-        self.root = Path(data_dir) / "tactics"
+        self.data_dir = Path(data_dir)
+        self.root = self.data_dir / "tactics"
         self.library_path = self.root / "library.json"
         self.overlay_state_path = self.root / "overlay_state.json"
 
-    def load(self) -> list[Tactic]:
-        if not self.library_path.is_file():
-            return []
+    @staticmethod
+    def _valid_library(raw):
+        return (type(raw.get("schema")) is int and raw["schema"] == TACTIC_SCHEMA
+                and isinstance(raw.get("tactics"), list)
+                and all(isinstance(row, dict) for row in raw["tactics"]))
+
+    @staticmethod
+    def _valid_overlay(raw):
+        return (type(raw.get("schema")) is int and raw["schema"] == TACTIC_SCHEMA
+                and isinstance(raw.get("states"), dict) and all(isinstance(v, dict) for v in raw["states"].values()))
+
+    def library_snapshot(self) -> dict | None:
         try:
-            payload = json.loads(self.library_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"택틱 라이브러리를 읽지 못했습니다: {exc}") from exc
-        if not isinstance(payload, dict) or payload.get("schema") != TACTIC_SCHEMA:
-            raise RuntimeError("현재 버전에서 생성한 택틱 라이브러리만 사용할 수 있습니다.")
+            return read_user_json(self.library_path, self._valid_library)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+
+    def load(self) -> list[Tactic]:
+        return self.decode_library(self.library_snapshot())
+
+    @staticmethod
+    def decode_library(payload: dict | None) -> list[Tactic]:
+        if payload is None:
+            return []
         rows = payload.get("tactics")
         if not isinstance(rows, list):
             raise RuntimeError("택틱 라이브러리 형식이 올바르지 않습니다.")
@@ -374,7 +394,17 @@ class TacticStore:
             out.append(tactic)
         return out
 
-    def save(self, tactics: list[Tactic]) -> Path:
+    def _require_writable(self) -> None:
+        from .services.data_backup import pending_restore_info
+        if pending_restore_info(self.data_dir) is not None:
+            raise RuntimeError("전체 복원이 예약되어 있습니다. 복원 또는 예약 취소 후 저장하세요.")
+
+    @exclusive_data_operation("self", attribute="data_dir")
+    def save(self, tactics: list[Tactic], *, expected=_UNCHECKED) -> Path:
+        self._require_writable()
+        current = read_user_json(self.library_path, lambda raw: self._valid_library(raw) and len(raw["tactics"]) <= MAX_TACTICS)
+        if expected is not _UNCHECKED and current != expected:
+            raise ValueError("택틱 라이브러리가 변경되었습니다. 다시 불러온 후 편집하세요.")
         if len(tactics) > MAX_TACTICS:
             raise ValueError(f"택틱은 최대 {MAX_TACTICS}개까지 저장할 수 있습니다.")
         for tactic in tactics:
@@ -384,20 +414,21 @@ class TacticStore:
                 raise ValueError(f"택틱 단계는 최대 {MAX_STEPS}개까지 저장할 수 있습니다.")
             if any(len(step.markers) > MAX_MARKERS_PER_STEP for step in tactic.steps):
                 raise ValueError(f"단계별 요소는 최대 {MAX_MARKERS_PER_STEP}개까지 저장할 수 있습니다.")
-        payload = {
-            "schema": TACTIC_SCHEMA,
-            "tactics": [tactic.to_dict(include_id=True) for tactic in tactics],
-        }
-        return atomic_write_json(self.library_path, payload, ensure_ascii=False, indent=2)
+        return atomic_write_json(self.library_path, self.library_payload(tactics), ensure_ascii=False, indent=2)
+
+    @staticmethod
+    def library_payload(tactics: list[Tactic]) -> dict:
+        return {"schema": TACTIC_SCHEMA, "tactics": [tactic.to_dict(include_id=True) for tactic in tactics]}
+
+    def overlay_snapshot(self) -> dict | None:
+        return read_user_json(self.overlay_state_path, self._valid_overlay)
 
     def load_overlay_states(self) -> dict[str, dict[str, Any]]:
-        if not self.overlay_state_path.is_file():
-            return {}
         try:
-            payload = json.loads(self.overlay_state_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            payload = self.overlay_snapshot()
+        except ValueError:
             return {}
-        if not isinstance(payload, dict) or payload.get("schema") != TACTIC_SCHEMA:
+        if payload is None:
             return {}
         states = payload.get("states")
         if not isinstance(states, dict):
@@ -408,6 +439,13 @@ class TacticStore:
             if isinstance(value, dict)
         }
 
-    def save_overlay_states(self, states: dict[str, dict[str, Any]]) -> Path:
+    @exclusive_data_operation("self", attribute="data_dir")
+    def save_overlay_states(self, states: dict[str, dict[str, Any]], *, expected=_UNCHECKED, expected_library=_UNCHECKED) -> Path:
+        self._require_writable()
+        if expected_library is not _UNCHECKED and self.library_snapshot() != expected_library:
+            raise ValueError("택틱 라이브러리가 변경되었습니다. 다시 불러온 후 저장하세요.")
+        current = self.overlay_snapshot()
+        if expected is not _UNCHECKED and current != expected:
+            raise ValueError("오버레이 위치 설정이 변경되었습니다. 다시 불러온 후 저장하세요.")
         payload = {"schema": TACTIC_SCHEMA, "states": states}
         return atomic_write_json(self.overlay_state_path, payload, ensure_ascii=False, indent=2)

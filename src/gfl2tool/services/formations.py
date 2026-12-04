@@ -116,8 +116,18 @@ class FormationService:
         ]
 
     def delete(self, plan_id: int) -> None:
-        with self.repo.transaction():
-            self.repo.con.execute("DELETE FROM formation_plans WHERE id=?", (plan_id,))
+        from .formation_preferences import FormationMemberPreferenceStore
+        from ..atomic_io import atomic_write_bytes
+        store = FormationMemberPreferenceStore(self.repo.path.parent)
+        previous = store.path.read_bytes() if store.path.is_file() else None
+        try:
+            with self.repo.transaction():
+                self.repo.con.execute("DELETE FROM formation_plans WHERE id=?", (plan_id,))
+                store.remove_captured_formation(plan_id)
+        except BaseException:
+            if previous is not None and (not store.path.is_file() or store.path.read_bytes() != previous):
+                atomic_write_bytes(store.path, previous)
+            raise
 
     def rename(self, plan_id: int, name: str) -> None:
         name = name.strip()
@@ -132,23 +142,24 @@ class FormationService:
             )
 
     def get(self, plan_id: int) -> dict[str, Any]:
-        plan = self.repo.con.execute("SELECT * FROM formation_plans WHERE id=?", (plan_id,)).fetchone()
-        if not plan:
-            raise ValueError("제대 계획을 찾을 수 없습니다.")
-        members: list[dict[str, Any]] = []
-        for row in self.repo.con.execute(
-            "SELECT * FROM formation_members WHERE plan_id=? ORDER BY position", (plan_id,)
-        ):
-            raw = dict(row)
-            members.append({
-                "plan_id": int(raw["plan_id"]),
-                "position": int(raw["position"]),
-                "doll_id": int(raw["doll_id"]),
-                "doll_name": raw.get("doll_name"),
-                "remolding_uids": json.loads(raw.get("remolding_uids_json") or "[]"),
-                "remolding_targets": json.loads(raw.get("remolding_targets_json") or "{}"),
-            })
-        return {**dict(plan), "members": members}
+        with self.repo.read_transaction():
+            plan = self.repo.con.execute("SELECT * FROM formation_plans WHERE id=?", (plan_id,)).fetchone()
+            if not plan:
+                raise ValueError("제대 계획을 찾을 수 없습니다.")
+            members: list[dict[str, Any]] = []
+            for row in self.repo.con.execute(
+                "SELECT * FROM formation_members WHERE plan_id=? ORDER BY position", (plan_id,)
+            ):
+                raw = dict(row)
+                members.append({
+                    "plan_id": int(raw["plan_id"]),
+                    "position": int(raw["position"]),
+                    "doll_id": int(raw["doll_id"]),
+                    "doll_name": raw.get("doll_name"),
+                    "remolding_uids": json.loads(raw.get("remolding_uids_json") or "[]"),
+                    "remolding_targets": json.loads(raw.get("remolding_targets_json") or "{}"),
+                })
+            return {**dict(plan), "members": members}
 
     def _validate_inventory_resources(self, remolding_uids: list[str]) -> None:
         for uid in remolding_uids:
@@ -283,13 +294,22 @@ class FormationService:
         optimized_members: dict[int, dict[str, Any]],
     ) -> list[dict[str, Any]]:
         final_members: list[dict[str, Any]] = []
+        positions = {str(member['position']) for member in plan['members']}
+        normalized = {str(pos): row for pos, row in optimized_members.items()}
+        if len(normalized) != len(optimized_members) or set(normalized) - positions:
+            raise ValueError('현재 제대에 없는 슬롯의 자동 배치 결과입니다. 다시 계산하세요.')
         for member in plan["members"]:
             pos = int(member["position"])
-            suggestion = optimized_members.get(pos) or optimized_members.get(str(pos))
+            suggestion = normalized.get(str(pos))
             if suggestion is None:
                 raise ValueError(f"{pos}번 슬롯의 자동 배치 결과가 없습니다. 다시 계산하세요.")
+            if not isinstance(suggestion, dict) or ("doll_id" in suggestion and suggestion["doll_id"] != member["doll_id"]):
+                raise ValueError(f"{pos}번 슬롯의 인형이 변경됐습니다. 다시 계산하세요.")
+            uids = suggestion.get("remolding_uids")
+            if not isinstance(uids, list):
+                raise ValueError(f"{pos}번 슬롯의 리몰딩 목록이 잘못됐습니다. 다시 계산하세요.")
             row = dict(member)
-            row["remolding_uids"] = [str(x) for x in suggestion.get("remolding_uids", [])]
+            row["remolding_uids"] = [str(x) for x in uids]
             final_members.append(row)
         return final_members
 
@@ -378,10 +398,19 @@ class FormationService:
                 name = doll_names.get(did) or member.get("doll_name") or fallback_names.get(did) or str(did)
                 names.append(str(name))
             out.append({**dict(row), "members": members, "member_names": names})
+        if out:
+            from .account_v35 import read_saved_v35
+            from .saved_formations import match_saved_formations
+            observations = match_saved_formations(out, read_saved_v35(self.repo))
+            for row in out:
+                row['observation'] = observations.get(row['id'])
+                if row['observation'] is not None:
+                    positions = [int(slot['slot_position']) for slot in row['observation']['slots'] if int(slot['doll_id'] or 0)>0]
+                    row['members'] = [dict(member, position=position) for member, position in zip(row['members'], positions)]
         return out
 
-    def import_game_formation(self, game_formation_id: int, new_name: str | None = None) -> int:
-        row = self.repo.con.execute("SELECT * FROM game_formations WHERE id=?", (game_formation_id,)).fetchone()
+    def import_game_formation(self, game_formation_id: int, new_name: str | None = None, *, restore_remoldings: bool = False) -> int:
+        row = next((r for r in self.list_game_formations() if r['id']==game_formation_id), None)
         if not row:
             raise ValueError("캡처된 게임 제대를 찾을 수 없습니다.")
         base_name = str(row["name"] or "게임 제대")
@@ -392,14 +421,53 @@ class FormationService:
             candidate = f"{name} ({suffix})"
             suffix += 1
 
-        members = json.loads(row["members_json"])
-        with self.repo.transaction():
-            plan_id = self._insert_plan_uncommitted(candidate)
-            for pos, member in enumerate(members, 1):
-                if pos > self.MAX_MEMBERS:
-                    break
-                doll_id = int(member.get("doll_id", 0) or 0)
-                if doll_id <= 0:
-                    continue
-                self._set_member_uncommitted(plan_id, pos, doll_id)
+        observation = row.get('observation')
+        if observation is not None and self.repo.con.in_transaction:
+            raise ValueError('저장 제대 가져오기는 독립 작업으로 실행해야 합니다.')
+        if restore_remoldings and observation is None:
+            raise ValueError('저장 제대의 검증된 리몰딩 정보가 없습니다.')
+        by_position = {int(slot['slot_position']): slot for slot in observation['slots']} if observation else {}
+        from .saved_formations import remolding_uids
+        prepared = []
+        seen = set()
+        for index, member in enumerate(row['members'], 1):
+            position = int(member.get('position', index))
+            doll_id = int(member.get('doll_id', 0) or 0)
+            if doll_id <= 0:
+                continue
+            if not 1 <= position <= self.MAX_MEMBERS or position in seen:
+                raise ValueError('지원하지 않는 저장 제대 슬롯 또는 중복 위치입니다.')
+            seen.add(position)
+            uids = remolding_uids(by_position[position]) if restore_remoldings else []
+            prepared.append((position, doll_id, uids))
+        # The original snapshot is stored with existing user preferences, not
+        # editable turn cycles or the global current equipment state.
+        from .formation_preferences import FormationMemberPreferenceStore
+        from ..atomic_io import atomic_write_bytes
+        store = FormationMemberPreferenceStore(self.repo.path.parent)
+        previous = store.path.read_bytes() if observation and store.path.is_file() else None
+        writing = False
+        try:
+            with self.repo.transaction():
+                plan_id = self._insert_plan_uncommitted(candidate)
+                for position, doll_id, uids in prepared:
+                    self._set_member_uncommitted(plan_id, position, doll_id, remolding_uids=uids)
+                if observation is not None:
+                    created_at = self.repo.con.execute('SELECT created_at FROM formation_plans WHERE id=?',(plan_id,)).fetchone()[0]
+                    writing = True
+                    store.save_captured_formation(plan_id, created_at, observation)
+        except BaseException:
+            if writing:
+                if previous is None:
+                    store.path.unlink(missing_ok=True)
+                else:
+                    atomic_write_bytes(store.path, previous)
+            raise
         return plan_id
+
+    def captured_formation(self, plan_id: int):
+        from .formation_preferences import FormationMemberPreferenceStore
+        row = self.repo.con.execute('SELECT created_at FROM formation_plans WHERE id=?',(plan_id,)).fetchone()
+        if row is None:
+            return None
+        return FormationMemberPreferenceStore(self.repo.path.parent).captured_formation(plan_id, row['created_at'])

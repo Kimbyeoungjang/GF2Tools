@@ -4,7 +4,6 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
-    QLabel,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -28,11 +27,12 @@ class ChecklistPage(DeferredRefreshPage):
         self.repo = repo
         self.store = ChecklistStore(repo.path.parent)
         self.lists: dict[str, QListWidget] = {}
+        self._loaded_payload = None
 
         root = page_layout(
             self,
             "체크리스트",
-            "일간은 매일, 주간은 매주 월요일, 월간은 매월 1일에 자동으로 체크가 초기화됩니다. 항목 이름과 순서는 자유롭게 수정할 수 있습니다.",
+            "자동 초기화: 매일 / 월요일 / 매월 1일",
         )
         panel, layout = section_panel("체크리스트 항목 관리")
         self.tabs = QTabWidget()
@@ -43,12 +43,15 @@ class ChecklistPage(DeferredRefreshPage):
         root.addWidget(panel, 1)
 
         actions = QHBoxLayout()
+        reload = QPushButton("다시 불러오기")
+        reload.clicked.connect(self._reload)
         reset = QPushButton("기본값으로 복원")
         save = QPushButton("체크리스트 저장")
         save.setObjectName("AccentButton")
         reset.clicked.connect(self._reset_defaults)
         save.clicked.connect(self._save)
         actions.addStretch(1)
+        actions.addWidget(reload)
         actions.addWidget(reset)
         actions.addWidget(save)
         root.addLayout(actions)
@@ -58,11 +61,6 @@ class ChecklistPage(DeferredRefreshPage):
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(8, 10, 8, 8)
         layout.setSpacing(10)
-
-        hint = QLabel("항목을 더블클릭하거나 아래의 ‘선택 편집’ 버튼으로 이름을 수정할 수 있습니다.")
-        hint.setObjectName("Muted")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
 
         listing = QListWidget()
         listing.setObjectName("ChecklistList")
@@ -114,7 +112,15 @@ class ChecklistPage(DeferredRefreshPage):
         return item
 
     def refresh(self) -> None:
+        if self._loaded_payload is not None and self._collect() != self._loaded_payload["items"]:
+            return
         payload = self.store.load()
+        if payload == self._loaded_payload:
+            return
+        self._render(payload)
+
+    def _render(self, payload: dict) -> None:
+        self._loaded_payload = payload
         for category in CATEGORIES:
             listing = self.lists[category]
             listing.blockSignals(True)
@@ -122,6 +128,12 @@ class ChecklistPage(DeferredRefreshPage):
             for row in payload["items"][category]:
                 listing.addItem(self._make_item(row))
             listing.blockSignals(False)
+
+    def _reload(self) -> None:
+        if self._loaded_payload is not None and self._collect() != self._loaded_payload["items"]:
+            if QMessageBox.question(self, "다시 불러오기", "저장하지 않은 편집을 취소할까요?") != QMessageBox.StandardButton.Yes:
+                return
+        self._render(self.store.load())
 
     def _add_item(self, category: str) -> None:
         listing = self.lists[category]
@@ -165,7 +177,12 @@ class ChecklistPage(DeferredRefreshPage):
         return out
 
     def _save(self) -> None:
-        self.store.replace_items(self._collect())
+        try:
+            self.store.replace_items(self._collect(), expected=self._loaded_payload)
+        except (ValueError, OSError, RuntimeError) as exc:
+            QMessageBox.warning(self, "저장 실패", str(exc))
+            return
+        self._render(self.store.load())
         self.dataChanged.emit()
         QMessageBox.information(self, "체크리스트", "체크리스트를 저장했습니다.")
 
@@ -176,6 +193,10 @@ class ChecklistPage(DeferredRefreshPage):
             "일간/주간/월간 항목을 기본 체크리스트로 되돌릴까요? 현재 체크 상태도 초기화됩니다.",
         ) != QMessageBox.StandardButton.Yes:
             return
-        self.store.reset_defaults()
-        self.refresh()
+        try:
+            self.store.reset_defaults(expected=self._loaded_payload)
+        except (ValueError, OSError, RuntimeError) as exc:
+            QMessageBox.warning(self, "저장 실패", str(exc))
+            return
+        self._render(self.store.load())
         self.dataChanged.emit()

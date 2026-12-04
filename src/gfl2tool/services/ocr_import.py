@@ -7,9 +7,16 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
+from collections import defaultdict
 from typing import Any
 
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+# Upper bounds for screenshot OCR; resizing three huge image variants at once
+# previously allocated hundreds of MB on 4K/8K captures.
+MAX_OCR_SOURCE_PIXELS = 64_000_000
+MAX_OCR_WORK_PIXELS = 18_000_000
 
 from .. import reference
 from ..runtime_paths import install_root
@@ -176,10 +183,25 @@ def ocr_subprocess_kwargs() -> dict[str, object]:
         kwargs["startupinfo"] = startup
     return kwargs
 
-def ocr_engine_status() -> dict[str, Any]:
+_engine_status_cache: tuple[str, float, dict[str, Any]] | None = None
+
+
+def ocr_engine_status(*, refresh: bool = False) -> dict[str, Any]:
+    """Avoid synchronous --list-langs on every OCR completion in the GUI."""
+    global _engine_status_cache
     executable = find_tesseract()
+    now = time.monotonic()
+    def snapshot(value: dict[str, Any]) -> dict[str, Any]:
+        return {**value, "languages": list(value.get("languages") or [])}
+
+    if not refresh and _engine_status_cache is not None:
+        path, checked_at, value = _engine_status_cache
+        if path == (executable or "") and now - checked_at < 30:
+            return snapshot(value)
     if not executable:
-        return {"available": False, "executable": "", "languages": []}
+        value = {"available": False, "executable": "", "languages": []}
+        _engine_status_cache = ("", now, value)
+        return snapshot(value)
     try:
         result = subprocess.run(
             [executable, "--list-langs"],
@@ -193,42 +215,136 @@ def ocr_engine_status() -> dict[str, Any]:
             **ocr_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
-        return {"available": False, "executable": executable, "languages": []}
+        value = {"available": False, "executable": executable, "languages": []}
+        _engine_status_cache = (executable, now, value)
+        return snapshot(value)
     stdout = result.stdout or ""
     languages = [line.strip() for line in stdout.splitlines()[1:] if line.strip()]
-    return {
+    value = {
         "available": result.returncode == 0,
         "executable": executable,
         "languages": languages,
         "korean": "kor" in languages or "Hangul" in languages,
         "english": "eng" in languages,
     }
+    _engine_status_cache = (executable, now, value)
+    return snapshot(value)
 
 
 def _prepared_variants(path: str | Path) -> list[tuple[Image.Image, int]]:
     with Image.open(path) as source:
+        width, height = source.size
+        if width <= 0 or height <= 0 or width * height > MAX_OCR_SOURCE_PIXELS:
+            raise ValueError("OCR 이미지의 크기가 너무 큽니다.")
         gray = ImageOps.exif_transpose(source).convert("L")
-    max_edge = max(gray.size)
-    scale = min(5.0, max(2.0, 2200 / max(1, max_edge)))
-    enlarged = gray.resize(
-        (max(1, round(gray.width * scale)), max(1, round(gray.height * scale))),
-        Image.Resampling.LANCZOS,
-    )
-    normal = ImageEnhance.Contrast(enlarged).enhance(1.55)
+    pixels = gray.width * gray.height
+    desired_scale = min(5.0, max(2.0, 2200 / max(1, max(gray.size))))
+    # The image may already be large enough; the pixel budget overrides the
+    # preferred upscaling factor rather than allocating unbounded intermediates.
+    scale = min(desired_scale, (MAX_OCR_WORK_PIXELS / max(1, pixels)) ** 0.5)
+    if abs(scale - 1.0) > 0.01:
+        gray = gray.resize(
+            (max(1, round(gray.width * scale)), max(1, round(gray.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    normal = ImageEnhance.Contrast(gray).enhance(1.55)
     sharp = normal.filter(ImageFilter.SHARPEN)
-    high = ImageEnhance.Contrast(enlarged).enhance(2.15).filter(ImageFilter.SHARPEN)
-    # Dark GF2 panels often OCR better in sparse-text mode; the normal full-row
-    # pass remains first for screenshots containing several option rows.
+    high = ImageEnhance.Contrast(gray).enhance(2.15).filter(ImageFilter.SHARPEN)
     return [(sharp, 6), (normal, 11), (high, 11)]
 
 
-def _run_ocr_variant(executable: str, image: Image.Image, *, language: str, psm: int) -> str:
+def _doll_name_aliases() -> dict[str, tuple[int, ...]]:
+    """Current installed Table names, not a fixed one-release OCR dictionary.
+
+    Colliding normalized aliases are left ambiguous; OCR must not guess an ID.
+    """
+    collected: dict[str, set[int]] = defaultdict(set)
+    displays = reference.bundled_doll_display_names()
+    bundled = reference.bundled_dolls()
+    program = reference.program_dolls()
+    for did in set(displays) | set(bundled) | set(program):
+        meta = program.get(did) or {}
+        for value in (displays.get(did), bundled.get(did), meta.get("name_ko")):
+            name = str(value or "").strip()
+            token = _compact(name)
+            if len(token) >= 2:
+                collected[token].add(int(did))
+    return {token: tuple(sorted(ids)) for token, ids in collected.items()}
+
+
+def _doll_ocr_vocabulary() -> tuple[str, ...]:
+    """Full Korean names and option labels for Tesseract's user dictionary."""
+    result: set[str] = set()
+    for name in (*reference.bundled_doll_display_names().values(),
+                 *(str(meta.get("name_ko") or "") for meta in reference.program_dolls().values())):
+        if 2 <= len(str(name).strip()) <= 24:
+            result.add(str(name).strip())
+    for meta in reference.remolding_options().values():
+        name = str(meta.get("nameKR") or "").strip()
+        if 2 <= len(name) <= 24:
+            result.add(name)
+    return tuple(sorted(result))
+
+
+def _match_doll_names(text: str) -> tuple[int, ...]:
+    """Longest non-overlapping full names first; avoid parent/variant false hits.
+
+    Search within each OCR line: concatenating unrelated lines could fabricate
+    a Doll name that never appeared on the image. If Table has two IDs for a
+    spelling, leave that alias unresolved rather than silently selecting one.
+    """
+    aliases = _doll_name_aliases()
+    tokens = sorted(
+        ((token, ids[0]) for token, ids in aliases.items() if len(ids) == 1),
+        key=lambda item: (-len(item[0]), item[0], item[1]),
+    )
+    found: list[int] = []
+    seen: set[int] = set()
+    for line in str(text or "").splitlines():
+        if line.startswith("--- OCR"):
+            continue
+        compact_line = _compact(line)
+        if not compact_line:
+            continue
+        matches: list[tuple[int, int, int, str]] = []
+        for token, did in tokens:
+            start = compact_line.find(token)
+            while start >= 0:
+                matches.append((start, start + len(token), did, token))
+                start = compact_line.find(token, start + 1)
+        # Prefer the longest variant even when a short alias occurs earlier.
+        taken: list[tuple[int, int]] = []
+        for start, end, did, _token in sorted(matches, key=lambda m: (-(m[1] - m[0]), m[0], m[2])):
+            if any(start < other_end and end > other_start for other_start, other_end in taken):
+                continue
+            taken.append((start, end))
+            if did not in seen:
+                seen.add(did)
+                found.append(did)
+    return tuple(found)
+
+
+def _run_ocr_variant(
+    executable: str, image: Image.Image, *, language: str, psm: int,
+    user_words: tuple[str, ...] = (),
+) -> str:
     with tempfile.TemporaryDirectory(prefix="gfl2-ocr-") as temp_dir:
         temp = Path(temp_dir) / "source.png"
-        image.save(temp, "PNG")
+        image.save(temp, "PNG", compress_level=1)
+        args = [executable, str(temp), "stdout", "-l", language, "--psm", str(psm)]
+        if user_words and ("kor" in language or "Hangul" in language):
+            words_path = Path(temp_dir) / "doll-words.txt"
+            try:
+                # The vocabulary is temporary OCR input, never persistent app data.
+                with words_path.open("w", encoding="utf-8") as handle:
+                    handle.write("\n".join(user_words) + "\n")
+            except OSError:
+                pass  # OCR remains usable without the optional word list.
+            else:
+                args.extend(["--user-words", str(words_path)])
         try:
             result = subprocess.run(
-                [executable, str(temp), "stdout", "-l", language, "--psm", str(psm)],
+                args,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -269,16 +385,25 @@ def ocr_image(path: str | Path) -> str:
 
     outputs: list[str] = []
     seen: set[str] = set()
-    for image, psm in _prepared_variants(path):
-        text = _run_ocr_variant(executable, image, language=language, psm=psm)
-        key = re.sub(r"\s+", " ", text).strip()
-        if key and key not in seen:
-            seen.add(key)
-            outputs.append(text)
-        # A clean pass that already finds 2-3 known option names needs no third
-        # subprocess; this keeps continuous OCR responsive.
-        if len(parse_inventory_ocr("\n".join(outputs))[1]) >= 3:
-            break
+    vocabulary = _doll_ocr_vocabulary()
+    variants = _prepared_variants(path)
+    try:
+        for image, psm in variants:
+            text = _run_ocr_variant(executable, image, language=language, psm=psm, user_words=vocabulary)
+            key = re.sub(r"\s+", " ", text).strip()
+            if key and key not in seen:
+                seen.add(key)
+                outputs.append(text)
+            # A clean pass that already finds three option rows needs no third
+            # subprocess; release unused large image variants immediately.
+            if len(parse_inventory_ocr("\n".join(outputs))[1]) >= 3:
+                break
+    finally:
+        # Three enlarged variants can occupy dozens of MB.  Release every
+        # image also on early-stop, cancellation and Tesseract failure; a
+        # long-running continuous capture must not wait for cyclic GC.
+        for image, _psm in variants:
+            image.close()
     return "\n--- OCR 보조 패스 ---\n".join(outputs).strip()
 
 
@@ -308,17 +433,13 @@ def _explicit_option_level(line: str, *, maximum: int = 6) -> int | None:
 
 def parse_inventory_ocr(text: str) -> tuple[list[OcrDollCandidate], list[OcrOptionCandidate]]:
     raw = str(text or "")
-    compact = _compact(raw)
+    displays = reference.bundled_doll_display_names()
+    program = reference.program_dolls()
     dolls: list[OcrDollCandidate] = []
-    seen_dolls: set[int] = set()
-    for doll_id, name in reference.bundled_doll_display_names().items():
-        token = _compact(name)
-        if not token or token not in compact:
-            continue
-        if int(doll_id) in seen_dolls:
-            continue
-        seen_dolls.add(int(doll_id))
-        dolls.append(OcrDollCandidate(int(doll_id), str(name), 60, 1))
+    for doll_id in _match_doll_names(raw):
+        name = str(displays.get(doll_id) or (program.get(doll_id) or {}).get("name_ko")
+                   or reference.bundled_dolls().get(doll_id) or f"인형 {doll_id}")
+        dolls.append(OcrDollCandidate(int(doll_id), name, 60, 1))
 
     options = reference.remolding_options()
     aliases: list[tuple[str, str]] = []

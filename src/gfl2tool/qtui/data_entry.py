@@ -34,7 +34,7 @@ from ..repository import Repository
 from ..services.ocr_import import ContinuousOcrGate, ocr_engine_status, ocr_image, parse_inventory_ocr
 from .data import OwnedDollCatalog
 from .dialogs.doll_picker import DollPickerDialog
-from .images import PortraitLoader
+from .images import PortraitLoader, shared_portrait_loader
 from .screen_region import ScreenRegionSelector
 from .widgets import BusyButton, section_panel, show_error
 from .workers import run_worker
@@ -103,7 +103,7 @@ class ManualInventoryWidget(QWidget):
         super().__init__(parent)
         self.repo = repo
         self.catalog = catalog or OwnedDollCatalog(repo)
-        self.portraits = portraits or PortraitLoader(self)
+        self.portraits = portraits or shared_portrait_loader(self)
         self._selected_doll_ids: set[int] = set()
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
@@ -347,10 +347,12 @@ class OcrInventoryWidget(QWidget):
         super().__init__(parent)
         self.repo = repo
         self.catalog = catalog or OwnedDollCatalog(repo)
-        self.portraits = portraits or PortraitLoader(self)
+        self.portraits = portraits or shared_portrait_loader(self)
         self.pool = QThreadPool.globalInstance()
         self._working = False
         self._live_enabled = False
+        # A pending OCR result must not enqueue itself after Stop / screen change.
+        self._live_generation = 0
         self._live_region: QRect | None = None
         self._live_screen_index = 0
         self._live_gate = ContinuousOcrGate()
@@ -478,7 +480,7 @@ class OcrInventoryWidget(QWidget):
             self.status.setText(f"OCR 엔진 준비됨 · {language_text} · {status.get('executable')}")
             self.status.setObjectName("SuccessText")
         else:
-            self.status.setText("OCR 엔진을 찾지 못했습니다. 시작 시 자동 설치를 시도하며, 실패한 경우 오른쪽 'OCR 엔진 복구'를 누르면 다시 시도합니다.")
+            self.status.setText("OCR 엔진 없음 · 복구를 눌러 설치")
             self.status.setObjectName("WarningText")
         self.status.style().unpolish(self.status)
         self.status.style().polish(self.status)
@@ -517,7 +519,7 @@ class OcrInventoryWidget(QWidget):
             self._live_region = QRect(selector.selected_rect)
             rect = self._live_region
             self.live_controls_hint.setText(f"{rect.width()}×{rect.height()} · ({rect.x()}, {rect.y()})")
-            self.live_status.setText("영역 선택 완료 · 시작하면 화면이 안정적으로 바뀔 때만 OCR합니다.")
+            self.live_status.setText("캡처 영역 선택됨")
         if was_enabled and self._live_region is not None:
             self._start_continuous()
 
@@ -546,23 +548,25 @@ class OcrInventoryWidget(QWidget):
             self._select_live_region()
             if self._live_region is None:
                 return
-        if not ocr_engine_status().get("available"):
+        if not ocr_engine_status(refresh=True).get("available"):
             QMessageBox.information(
                 self,
                 "연속 화면 OCR",
                 "OCR 엔진이 아직 준비되지 않았습니다. OCR 엔진 복구를 실행한 뒤 다시 시도하세요.",
             )
             return
+        self._live_generation += 1
         self._live_enabled = True
         self._live_gate.reset()
         self._live_failures = 0
         self._live_next_ready_at = 0.0
         self._live_ready_summary = ""
         self.live_toggle.setText("연속 인식 중지")
-        self.live_status.setText("화면 감시 중 · 현재 항목부터 약 0.5초 안정되면 인식하고, 이후 작은 옵션 변화도 자동 감지합니다.")
+        self.live_status.setText("연속 인식 중")
         self._live_timer.start()
 
     def stop_continuous(self) -> None:
+        self._live_generation += 1
         self._live_enabled = False
         self._live_timer.stop()
         if hasattr(self, "live_toggle"):
@@ -572,7 +576,7 @@ class OcrInventoryWidget(QWidget):
         if hasattr(self, "live_status") and self._live_region is not None:
             option_count = sum(len(group) for group in self._live_groups)
             suffix = f" · 누적 옵션 {option_count}개" if option_count else ""
-            self.live_status.setText(f"연속 인식 중지됨{suffix} · 같은 영역에서 다시 시작할 수 있습니다.")
+            self.live_status.setText(f"연속 인식 중지{suffix}")
 
     def _grab_live_image(self):
         screen = self._selected_screen()
@@ -585,14 +589,20 @@ class OcrInventoryWidget(QWidget):
         # screen and multiplied by DPR manually; on several Windows DPI /
         # borderless-fullscreen combinations that double-scaled the crop and
         # OCR received a completely different area from the one the user drew.
-        pixmap = screen.grabWindow(0, rect.x(), rect.y(), rect.width(), rect.height())
+        try:
+            pixmap = screen.grabWindow(0, rect.x(), rect.y(), rect.width(), rect.height())
+        except (RuntimeError, OSError):
+            return None
         if not pixmap.isNull() and pixmap.width() >= 8 and pixmap.height() >= 8:
             return pixmap.toImage()
 
         # Conservative fallback for platforms where region-grab is not
         # implemented: map using the actual pixmap/logical-screen ratio rather
         # than assuming devicePixelRatio() describes the backing image size.
-        full = screen.grabWindow(0)
+        try:
+            full = screen.grabWindow(0)
+        except (RuntimeError, OSError):
+            return None
         if full.isNull():
             return None
         logical = screen.geometry()
@@ -645,26 +655,38 @@ class OcrInventoryWidget(QWidget):
             return
         if state in {"changed", "stabilizing"}:
             elapsed = min(self._live_gate.settling_elapsed(now), self._live_gate.max_settle_seconds)
-            self.live_status.setText(
-                f"화면 변화 감지 · 안정화 {elapsed:.1f}/{self._live_gate.max_settle_seconds:.1f}초 · "
-                f"변화량 {delta:.1f} · 전환이 감지되면 동일 수치라도 새 항목으로 인식합니다."
-            )
+            self.live_status.setText(f"화면 안정화 {elapsed:.1f}/{self._live_gate.max_settle_seconds:.1f}초")
 
     def _start_live_ocr(self, image, signature: bytes) -> None:
-        path = self.repo.path.parent / ".ocr_live_scan.png"
-        if not image.save(str(path), "PNG"):
-            self.live_status.setText("연속 OCR 임시 이미지를 저장하지 못했습니다.")
+        if self._working:
             return
+        path = self.repo.path.parent / ".ocr_live_scan.png"
+        try:
+            saved = image.save(str(path), "PNG")
+        except (OSError, RuntimeError):
+            saved = False
+        if not saved:
+            # Avoid trying to save the same unwriteable frame every 150 ms.
+            self._live_gate.mark_ocr(signature)
+            self._live_failures += 1
+            if self._live_enabled and self._live_failures >= 3:
+                self.stop_continuous()
+                self.live_status.setText("OCR 이미지 저장 실패 · 연속 인식 중지")
+            else:
+                self.live_status.setText("OCR 이미지 저장 실패 · 저장 위치 확인")
+            return
+        generation = self._live_generation
         self._working = True
-        self.live_status.setText(
-            f"캡처 {image.width()}×{image.height()} px · OCR 중… "
-            "(인식 실패 시 저장된 .ocr_live_scan.png를 확인하세요.)"
-        )
+        self.live_status.setText("OCR 인식 중…")
         run_worker(
             self.pool,
             lambda: ocr_image(path),
-            on_result=lambda result, sig=signature: self._live_ocr_ready(sig, result),
-            on_error=lambda error, sig=signature: self._live_ocr_failed(sig, error),
+            on_result=lambda result, sig=signature, g=generation: (
+                self._live_ocr_ready(sig, result) if g == self._live_generation else None
+            ),
+            on_error=lambda error, sig=signature, g=generation: (
+                self._live_ocr_failed(sig, error) if g == self._live_generation else None
+            ),
             on_finished=self._ocr_finished,
         )
 
@@ -782,6 +804,8 @@ class OcrInventoryWidget(QWidget):
         self.live_remove_selected.setEnabled(False)
 
     def _choose_image(self) -> None:
+        if self._working:
+            return
         path, _filter = QFileDialog.getOpenFileName(
             self,
             "리몰딩 OCR 이미지 선택",
@@ -792,6 +816,8 @@ class OcrInventoryWidget(QWidget):
             self._start_ocr(path)
 
     def _clipboard_ocr(self) -> None:
+        if self._working:
+            return
         image = QApplication.clipboard().image()
         if image.isNull():
             QMessageBox.information(self, "클립보드 OCR", "클립보드에 이미지가 없습니다.")

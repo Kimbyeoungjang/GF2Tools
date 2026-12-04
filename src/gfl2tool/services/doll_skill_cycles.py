@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from ..atomic_io import atomic_write_json
+from ..user_json import read_user_json, versioned_maps
 
 SCHEMA_ID = "gfl2-doll-skill-cycles"
 SCHEMA_VERSION = 2
@@ -61,12 +61,18 @@ class DollSkillCycleStore:
     def __init__(self, data_dir: str | Path):
         self.path = Path(data_dir) / "doll_skill_cycles.json"
 
+    @staticmethod
+    def _valid(raw):
+        return (versioned_maps(raw, SCHEMA_ID, (1, SCHEMA_VERSION), ('profiles',)) and all(isinstance(v, dict) if raw['schema_version'] == 1 else isinstance(v, list) for v in raw['profiles'].values()))
+
     def load(self) -> dict[int, list[str]]:
         if not self.path.is_file():
             return {}
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
+            raw = read_user_json(self.path, self._valid)
+        except ValueError:
+            return {}
+        if raw is None:
             return {}
         if not isinstance(raw, dict) or raw.get("schema_id") != SCHEMA_ID:
             return {}
@@ -88,6 +94,7 @@ class DollSkillCycleStore:
         return out
 
     def save(self, profiles: dict[int, list[str]]) -> Path:
+        read_user_json(self.path, self._valid)
         normalized: dict[str, list[str]] = {}
         for raw_doll_id, raw_actions in profiles.items():
             try:

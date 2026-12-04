@@ -7,6 +7,8 @@ from .runtime_paths import install_root
 
 
 def main() -> None:
+    from multiprocessing import freeze_support
+    freeze_support()
     root = install_root()
     root.mkdir(parents=True, exist_ok=True)
     os.chdir(root)

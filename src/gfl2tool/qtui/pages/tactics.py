@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QIODevice, QThreadPool, QTimer, Qt
+from PySide6.QtGui import QImageReader
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -17,6 +18,8 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QMenu,
+    QToolButton,
     QPushButton,
     QProgressBar,
     QSpinBox,
@@ -30,10 +33,11 @@ from ...atomic_io import atomic_write_bytes, atomic_write_json
 from ...repository import Repository
 from ...services.tactic_equipment import TacticEquipmentCatalog
 from ...services.doll_skill_cycles import replace_skill_cycles_in_tactic
-from ...tactic_image_import import TacticImageImportResult, import_tactic_image
+from ...tactic_image_import import TacticImageImportResult, import_tactic_image, reimport_tactic_region
 from ...tactics import (
     MAX_STEPS,
     MAX_TACTICS,
+    TACTIC_SCHEMA,
     Tactic,
     TacticMarker,
     TacticStep,
@@ -42,7 +46,7 @@ from ...tactics import (
     encode_tactic_share,
 )
 from ..data import OwnedDollCatalog
-from ..dialogs.tactic_image_import import TacticImageImportReviewDialog
+from ..dialogs.tactic_image_import import TacticImageImportReviewDialog, _TacticRetryRegionDialog
 from ..dialogs.tactic_units import TacticUnitsDialog
 from ..dialogs.tactic_visuals import TacticVisualSettingsDialog
 from ..images import PortraitLoader
@@ -115,6 +119,12 @@ class TacticsPage(DeferredRefreshPage):
         self.overlay_states: dict[str, dict] = {}
         self.overlays: list[TacticOverlayWindow] = []
         self._loaded = False
+        self._library_snapshot = None
+        self._overlay_snapshot = None
+        self._overlay_read_failed = False
+        self._pending_ocr = None
+        self._ocr_error = None
+        self._ocr_reviewing = False
         self._updating = False
         self._dirty = False
         self._image_importing = False
@@ -141,6 +151,7 @@ class TacticsPage(DeferredRefreshPage):
             ("새 택틱", self._new_tactic),
             ("복제", self._duplicate_tactic),
             ("삭제", self._delete_tactic),
+            ("다시 불러오기", self._reload_library),
         ):
             button = QPushButton(text)
             if handler == self._delete_tactic:
@@ -150,7 +161,11 @@ class TacticsPage(DeferredRefreshPage):
         self.image_import_button = BusyButton("이미지 인식")
         self.image_import_button.clicked.connect(self._import_image)
         edit_row.addWidget(self.image_import_button)
-        visual_settings = QPushButton("⚙ 표시 설정 새 창에서 열기")
+        self.ocr_review_button = QPushButton("인식 결과 확인")
+        self.ocr_review_button.clicked.connect(self._review_or_retry_ocr)
+        self.ocr_review_button.hide()
+        edit_row.addWidget(self.ocr_review_button)
+        visual_settings = QPushButton("표시 설정")
         visual_settings.setToolTip("택틱과 오버레이의 현재 색상을 확인할 수 있는 별도 설정 창을 엽니다.")
         visual_settings.clicked.connect(self._open_visual_settings)
         edit_row.addWidget(visual_settings)
@@ -162,36 +177,33 @@ class TacticsPage(DeferredRefreshPage):
         root.addLayout(edit_row)
 
         self.image_import_progress = QProgressBar()
-        self.image_import_progress.setRange(0, 0)
+        self.image_import_progress.setRange(0, 5)
         self.image_import_progress.setTextVisible(True)
-        self.image_import_progress.setFormat("인식 중…")
-        self.image_import_progress.setMaximumWidth(220)
+        self.image_import_progress.setFormat("0 / 5")
+        self.image_import_progress.setMaximumWidth(160)
         self.image_import_progress.setFixedHeight(22)
         self.image_import_progress.hide()
         edit_row.insertWidget(edit_row.count() - 2, self.image_import_progress)
+        self.image_import_stage = QLabel("")
+        self.image_import_stage.setObjectName("Muted")
+        self.image_import_stage.setMinimumWidth(220)
+        self.image_import_stage.hide()
+        edit_row.insertWidget(edit_row.count() - 2, self.image_import_stage)
 
-        share_row = QHBoxLayout()
-        share_label = QLabel("공유 · 출력")
-        share_label.setObjectName("Muted")
-        share_row.addWidget(share_label)
-        for text, handler in (
-            ("전체 미리보기", self._preview_sheet),
-            ("이미지 내보내기", self._export_sheet),
-            ("공유 코드", self._share_code),
-            ("공유 코드 불러오기", self._import_share_code),
-        ):
-            button = QPushButton(text)
-            button.clicked.connect(handler)
-            share_row.addWidget(button)
-        share_row.addStretch(1)
-        file_label = QLabel("파일")
-        file_label.setObjectName("Muted")
-        share_row.addWidget(file_label)
-        for text, handler in (("JSON 불러오기", self._import_json), ("JSON 내보내기", self._export_json)):
-            button = QPushButton(text)
-            button.clicked.connect(handler)
-            share_row.addWidget(button)
-        root.addLayout(share_row)
+        for title, actions in (("공유 · 출력", (("전체 미리보기", self._preview_sheet),
+                                  ("이미지 내보내기", self._export_sheet),
+                                  ("공유 코드", self._share_code),
+                                  ("공유 코드 불러오기", self._import_share_code))),
+                               ("파일", (("JSON 불러오기", self._import_json),
+                                         ("JSON 내보내기", self._export_json)))):
+            tool = QToolButton(self)
+            tool.setText(title)
+            tool.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            menu = QMenu(tool)
+            for text, handler in actions:
+                menu.addAction(text, handler)
+            tool.setMenu(menu)
+            edit_row.insertWidget(edit_row.count() - 2, tool)
         return root
 
     def _build_library_panel(self):
@@ -431,12 +443,60 @@ class TacticsPage(DeferredRefreshPage):
         # Equipment/key suggestions come from the local reference catalog and
         # imported user-data file. Reload them whenever this page refreshes.
         self._equipment_data = self.equipment_catalog.load()
-        if self._loaded:
+        if self._dirty:
+            if self.store.library_snapshot() != self._library_snapshot:
+                raise ValueError("택틱 라이브러리가 변경되었습니다. 저장되지 않은 편집을 보존했습니다. 다시 불러오기에서 확인하세요.")
+            self._flush_save()
+            if self._dirty:
+                return
+        self._reload_if_changed()
+
+    def _reload_if_changed(self, *, force=False) -> None:
+        library = self.store.library_snapshot()
+        overlay_error = None
+        try:
+            overlay = self.store.overlay_snapshot()
+        except ValueError as exc:
+            # A damaged placement file must not make the library itself unusable.
+            overlay, overlay_error = None, str(exc)
+        if (self._loaded and not force and library == self._library_snapshot
+                and overlay == self._overlay_snapshot and bool(overlay_error) == self._overlay_read_failed):
             return
-        self.tactics = self.store.load()
-        self.overlay_states = self.store.load_overlay_states()
+        selected = self._current_tactic() if self._loaded else None
+        selected_id = selected.tactic_id if selected is not None else None
+        tactics = self.store.decode_library(library)
+        # Restored positions must not be overwritten by an old open overlay.
+        for window in list(self.overlays):
+            try:
+                window.stateSaved.disconnect(self._overlay_state_saved)
+                window.close()
+            except RuntimeError:
+                pass
+        self.overlays.clear()
+        self.tactics = tactics
+        self.overlay_states = dict(overlay["states"]) if overlay is not None else {}
+        self._library_snapshot = library
+        self._overlay_snapshot = overlay
+        self._overlay_read_failed = bool(overlay_error)
         self._loaded = True
-        self._rebuild_tactic_list(select=0)
+        self._rebuild_tactic_list(select=next((i for i, t in enumerate(tactics) if t.tactic_id == selected_id), 0))
+        if overlay_error:
+            self.refreshFailed.emit(overlay_error)
+
+    def _reload_library(self) -> None:
+        if self._dirty and QMessageBox.question(self, "다시 불러오기", "저장하지 못한 택틱 편집을 폐기하고 현재 저장본을 불러올까요?") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._reload_if_changed(force=True)
+        except Exception as exc:
+            show_error(self, "택틱 불러오기 실패", exc)
+            return
+        self.save_timer.stop()
+        self._dirty = False
+
+    def on_deactivated(self) -> None:
+        self.save_timer.stop()
+        self._flush_save()
 
     def _current_tactic(self) -> Tactic | None:
         row = self.tactic_list.currentRow()
@@ -459,7 +519,8 @@ class TacticsPage(DeferredRefreshPage):
         if not self._dirty:
             return
         try:
-            self.store.save(self.tactics)
+            self.store.save(self.tactics, expected=self._library_snapshot)
+            self._library_snapshot = self.store.library_payload(self.tactics)
         except Exception as exc:
             self.refreshFailed.emit(f"택틱 라이브러리를 저장하지 못했습니다: {exc}")
             return
@@ -897,7 +958,7 @@ class TacticsPage(DeferredRefreshPage):
         self.tactics.pop(row)
         self.overlay_states.pop(tactic.tactic_id, None)
         try:
-            self.store.save_overlay_states(self.overlay_states)
+            self._save_overlay_states(self.overlay_states)
         except Exception as exc:
             self.refreshFailed.emit(f"오버레이 위치 설정을 저장하지 못했습니다: {exc}")
         self._rebuild_tactic_list(select=min(row, len(self.tactics) - 1) if self.tactics else -1)
@@ -989,69 +1050,133 @@ class TacticsPage(DeferredRefreshPage):
         self.grid.update()
 
     def _import_image(self) -> None:
-        if self._image_importing:
+        if self._image_importing or self._ocr_reviewing:
             return
+        if self._pending_ocr is not None:
+            if QMessageBox.question(self, "새 이미지 인식", "검토하지 않은 이전 인식 결과를 새 이미지로 교체할까요?") != QMessageBox.StandardButton.Yes:
+                return
         if len(self.tactics) >= MAX_TACTICS:
             QMessageBox.information(self, "택틱", f"택틱은 최대 {MAX_TACTICS}개까지 저장할 수 있습니다.")
             return
         path, _filter = QFileDialog.getOpenFileName(
-            self,
-            "택틱 이미지 인식",
-            "",
-            "이미지 (*.png *.jpg *.jpeg *.webp *.bmp);;모든 파일 (*)",
-        )
-        if not path:
-            return
+            self, "택틱 이미지 인식", "", "이미지 (*.png *.jpg *.jpeg *.webp *.bmp);;모든 파일 (*)")
+        if path:
+            self._start_image_import(path)
+
+    def _start_image_import(self, path, region=None):
         self._image_importing = True
+        self._pending_ocr = self._ocr_error = None
         self._image_import_path = path
+        self.ocr_review_button.hide()
         self.image_import_button.set_busy(True, "이미지 인식")
-        self.image_import_progress.setFormat("인식 중…")
+        self.image_import_progress.setRange(0, 5)
+        self.image_import_progress.setValue(0)
+        self.image_import_progress.setFormat("0 / 5")
+        self.image_import_stage.setText("격자 탐색 준비 중")
         self.image_import_progress.show()
-        run_progress_worker(
-            self.pool,
-            lambda progress: import_tactic_image(path, progress=progress),
-            on_progress=self._image_import_progress,
-            on_result=self._image_import_ready,
-            on_error=self._image_import_failed,
-            on_finished=self._image_import_finished,
-        )
+        self.image_import_stage.show()
+        try:
+            run_progress_worker(
+                self.pool,
+                lambda progress: (import_tactic_image(path, progress=progress) if region is None
+                                  else reimport_tactic_region(path, region, progress=progress)),
+                on_progress=self._image_import_progress,
+                on_result=self._image_import_ready,
+                on_error=self._image_import_failed,
+                on_finished=self._image_import_finished,
+            )
+        except Exception as exc:
+            self._image_import_failed(str(exc))
+            self._image_import_finished()
 
     def _image_import_progress(self, text: str) -> None:
         message = str(text or "").strip() or "인식 중…"
-        self.image_import_progress.setFormat(message)
+        # These are *completed pipeline phases*, not a time estimate.
+        # The current stage can take longer when Tesseract processes many cells.
+        import re
+        phase = re.match(r"^(\d)/5\s*·\s*(.+)$", message)
+        if phase:
+            self.image_import_progress.setValue(min(5, max(0, int(phase.group(1)))))
+            self.image_import_progress.setFormat(f"{phase.group(1)} / 5")
+            self.image_import_stage.setText(phase.group(2))
+        else:
+            self.image_import_stage.setText(message)
 
     def _image_import_ready(self, result: object) -> None:
-        self.image_import_progress.setFormat("인식 완료")
-        if not isinstance(result, TacticImageImportResult):
-            self._image_import_failed("이미지 인식 결과 형식이 올바르지 않습니다.")
+        if not isinstance(result, TacticImageImportResult) or not self._image_import_path:
+            self._image_import_failed("이미지 인식 결과 또는 원본 경로가 올바르지 않습니다.")
             return
-        if not self._image_import_path:
-            self._image_import_failed("이미지 인식 원본 경로를 확인하지 못했습니다.")
+        # New OCR results are independent of an existing library snapshot.
+        # Never destroy a result because a page was hidden or a backup restored.
+        self._pending_ocr = (self._image_import_path, result)
+        self.image_import_progress.setValue(5)
+        self.image_import_progress.setFormat("완료")
+        self.image_import_stage.setText("인식 완료 · 검토 대기")
+
+    def _review_or_retry_ocr(self):
+        if self._image_importing or self._ocr_reviewing or not self.page_active:
             return
-        dialog = TacticImageImportReviewDialog(self._image_import_path, result, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        if self._pending_ocr is None:
+            if not self._ocr_error or not self._image_import_path:
+                return
+            path = self._image_import_path
+            reader = QImageReader(path)
+            reader.setAutoTransform(True)
+            image = reader.read()
+            if image.isNull():
+                show_error(self, "원본 열기 실패", reader.errorString())
+                return
+            retry = _TacticRetryRegionDialog(image, (0, 0, image.width(), image.height()), self)
+            if retry.exec() == QDialog.DialogCode.Accepted and (region := retry.selected_box()):
+                self._start_image_import(path, region)
             return
+        path, result = self._pending_ocr
+        self._ocr_reviewing = True
         try:
+            dialog = TacticImageImportReviewDialog(path, result, self)
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            self._pending_ocr = (path, dialog.result)
+            if not accepted:
+                self.image_import_stage.setText("검토 보류 · 인식 결과 보관 중")
+                return
             tactic = dialog.selected_tactic()
-        except ValueError as exc:
+            # Existing unsaved edits must be saved or explicitly reconciled first.
+            self._flush_save()
+            if self._dirty:
+                raise ValueError("기존 택틱 편집을 먼저 저장하거나 다시 불러오세요. 인식 결과는 보관했습니다.")
+            self._reload_if_changed()
+            if len(self.tactics) >= MAX_TACTICS:
+                raise ValueError(f"택틱은 최대 {MAX_TACTICS}개까지 저장할 수 있습니다.")
+            # Atomically append to the latest library, not the snapshot at OCR start.
+            updated = [*self.tactics, tactic]
+            self.store.save(updated, expected=self._library_snapshot)
+            self._library_snapshot = self.store.library_payload(updated)
+            self.tactics = updated
+            self._pending_ocr = None
+            self.ocr_review_button.hide()
+            self.image_import_stage.setText("택틱 추가 완료")
+            self._rebuild_tactic_list(select=len(self.tactics) - 1)
+        except Exception as exc:
             show_error(self, "택틱 이미지 인식 결과", exc)
-            return
-        if len(self.tactics) >= MAX_TACTICS:
-            QMessageBox.information(self, "택틱", f"택틱은 최대 {MAX_TACTICS}개까지 저장할 수 있습니다.")
-            return
-        self.tactics.append(tactic)
-        self._rebuild_tactic_list(select=len(self.tactics) - 1)
-        self._queue_save()
+        finally:
+            self._ocr_reviewing = False
 
     def _image_import_failed(self, error: str) -> None:
+        self._ocr_error = str(error)
         self.image_import_progress.setFormat("인식 실패")
-        show_error(self, "택틱 이미지 인식 실패", error)
+        self.image_import_stage.setText("인식 실패 · 영역 지정 재시도 가능")
+        self.image_import_stage.setToolTip(self._ocr_error)
+        if self.page_active:
+            show_error(self, "택틱 이미지 인식 실패", error)
 
     def _image_import_finished(self) -> None:
         self._image_importing = False
-        self._image_import_path = None
         self.image_import_button.set_busy(False)
-        QTimer.singleShot(1600, self.image_import_progress.hide)
+        self.ocr_review_button.setText("인식 결과 확인" if self._pending_ocr is not None else "영역 지정 재시도")
+        self.ocr_review_button.setVisible(self._pending_ocr is not None or self._ocr_error is not None)
+        self.image_import_progress.hide()
+        if self._pending_ocr is not None and self.page_active:
+            QTimer.singleShot(0, self._review_or_retry_ocr)
 
     def _import_json(self) -> None:
         path, _filter = QFileDialog.getOpenFileName(self, "택틱 JSON 불러오기", "", "GFL2 Tactic (*.json);;JSON (*.json)")
@@ -1154,6 +1279,8 @@ class TacticsPage(DeferredRefreshPage):
         self.overlays.clear()
 
         self._flush_save()
+        if self._dirty:
+            return
         overlay = TacticOverlayWindow(
             tactic,
             start_index=max(0, self.step_list.currentRow()),
@@ -1166,13 +1293,21 @@ class TacticsPage(DeferredRefreshPage):
         overlay.raise_()
         overlay.activateWindow()
 
+    def _save_overlay_states(self, states: dict) -> None:
+        if self._overlay_read_failed:
+            raise ValueError("오버레이 위치 설정을 읽지 못했습니다. 원본을 보존하고 백업에서 복원하세요.")
+        self.store.save_overlay_states(states, expected=self._overlay_snapshot, expected_library=self._library_snapshot)
+        self._overlay_snapshot = {"schema": TACTIC_SCHEMA, "states": {key: dict(value) for key, value in states.items()}}
+
     def _overlay_state_saved(self, tactic_id: str, state: object) -> None:
-        if isinstance(state, dict):
-            self.overlay_states[str(tactic_id)] = dict(state)
+        if isinstance(state, dict) and any(t.tactic_id == str(tactic_id) for t in self.tactics):
+            states = {**self.overlay_states, str(tactic_id): dict(state)}
             try:
-                self.store.save_overlay_states(self.overlay_states)
+                self._save_overlay_states(states)
             except Exception as exc:
                 self.refreshFailed.emit(f"오버레이 위치 설정을 저장하지 못했습니다: {exc}")
+                return
+            self.overlay_states = states
 
     def _forget_overlay(self, overlay: TacticOverlayWindow) -> None:
         try:
@@ -1189,10 +1324,21 @@ class TacticsPage(DeferredRefreshPage):
         for overlay in list(self.overlays):
             overlay.apply_runtime_settings()
 
+    def close_block_reason(self) -> str:
+        if self._image_importing:
+            return "택틱 이미지 인식 중입니다. 완료 후 종료하세요."
+        return super().close_block_reason()
+
     def prepare_close(self) -> None:
+        if self._pending_ocr is not None and QMessageBox.question(
+            self, "미검토 인식 결과", "아직 저장하지 않은 OCR 결과가 있습니다. 결과를 폐기하고 종료할까요?"
+        ) != QMessageBox.StandardButton.Yes:
+            raise RuntimeError("인식 결과를 먼저 확인하고 저장하세요.")
         self.save_timer.stop()
         if self._dirty:
             self._flush_save()
+        if self._dirty:
+            raise RuntimeError("택틱 라이브러리를 저장하지 못했습니다.")
         for overlay in list(self.overlays):
             overlay.close()
         self.overlays.clear()

@@ -25,6 +25,7 @@ EXPECTED_TABLES = {
     "remolding_option_overrides",
     "remolding_target_profiles",
     "remolding_character_profiles",
+    "account_captures",
 }
 
 
@@ -36,7 +37,7 @@ def test_new_database_uses_only_current_schema():
     # The schema contract itself is asserted against a real temporary DB in the
     # next test. These constants define the current schema family explicitly.
     assert SCHEMA_ID == SNAPSHOT_SCHEMA_ID == "gfl2-tools"
-    assert SCHEMA_VERSION == SNAPSHOT_VERSION == 2
+    assert SCHEMA_VERSION == SNAPSHOT_VERSION == 3
 
 
 def test_current_database_contains_no_removed_inventory_tables_or_columns(tmp_path):
@@ -79,7 +80,7 @@ def test_v1_database_migrates_by_dropping_only_noncurrent_diagnostic_tables(tmp_
             )
         }
         assert tables == EXPECTED_TABLES
-        assert migrated.get_meta("schema_version") == "2"
+        assert migrated.get_meta("schema_version") == "3"
         assert migrated.rows("game_formations")[0]["name"] == "keep"
 
 def test_wrong_schema_version_is_rejected_without_automatic_migration(tmp_path):
@@ -201,7 +202,9 @@ def test_gui_entrypoint_reports_only_schema_mismatch_as_database_error():
     assert "except SchemaMismatchError as exc:" in source
     assert "except RuntimeError as exc:" not in source
     assert "현재 릴리스에서 생성한 DB만 지원합니다" in source
-    assert "기존 data/gfl2.db를 다른 이름으로 보관하거나 삭제" in source
+    assert "기존 DB와 백업을 보관하고 호환되는 버전 또는 정상 백업으로 복구하세요" in source
+    assert "자동 삭제하지 않습니다" in source
+    assert "기존 data/gfl2.db를 다른 이름으로 보관하거나 삭제" not in source
 
 
 
@@ -238,6 +241,6 @@ def test_current_schema_assets_are_exactly_the_supported_sets():
     schema_files = {path.name for path in schema_root.glob("*.proto")} if schema_root.is_dir() else set()
     reference_files = {path.name for path in (root / "src/gfl2tool/reference_data").iterdir() if path.is_file()}
     assert schema_files == set()
-    assert reference_files == {"doll_asset_aliases.json", "dolls.json", "program_dolls.json", "program_remolding_catalog.json", "program_version.json", "remolding_rules.json", "tactic_equipment_catalog.json"}
+    assert reference_files == {"doll_asset_aliases.json", "dolls.json", "program_dolls.json", "program_remolding_catalog.json", "program_version.json", "remolding_rules.json", "tactic_equipment_catalog.json", "item_name_candidates.json", "account_reference.json", "loadout_compatibility.json"}
 
 

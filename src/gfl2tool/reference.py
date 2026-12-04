@@ -10,6 +10,7 @@ from typing import Any
 _OVERRIDE_ROOT: Path | None = None
 
 REFERENCE_DATASETS: dict[str, dict[str, str]] = {
+    "account_reference": {"label": "계정 계산 기준", "filename": "account_reference.json"},
     "dolls": {"label": "인형 ID/기본명", "filename": "dolls.json"},
     "doll_asset_aliases": {"label": "인형 이미지 별칭", "filename": "doll_asset_aliases.json"},
     "program_dolls": {"label": "프로그램 인형 카탈로그", "filename": "program_dolls.json"},
@@ -48,9 +49,37 @@ def _load(name: str) -> Any:
                 # bundled catalog and made a fresh install look like it had no
                 # basic character data.  Keep the bundled file as a hard
                 # fallback; imports still validate before writing overrides.
+                dataset_key = next(
+                    (key for key, meta in REFERENCE_DATASETS.items() if meta["filename"] == name),
+                    None,
+                )
+                # A manually copied or interrupted override must not prevent
+                # startup. Reject malformed shapes before they reach services.
+                if dataset_key is not None:
+                    validate_dataset_payload(dataset_key, payload)
                 if name != "dolls.json" or (isinstance(payload, dict) and payload):
+                    if name == "remolding_rules.json" and isinstance(payload, dict):
+                        # A user-imported rules snapshot can predate newly
+                        # bundled Dolls. Preserve customized records while
+                        # making newer built-in characters available after
+                        # a program upgrade without deleting user data.
+                        bundled = json.loads(_bundled_path(name).read_text(encoding="utf-8"))
+                        local_chars = payload.get("characters")
+                        default_chars = bundled.get("characters")
+                        if isinstance(local_chars, list) and isinstance(default_chars, list):
+                            keys = {
+                                str(row.get("key"))
+                                for row in local_chars if isinstance(row, dict)
+                            }
+                            missing = [
+                                row for row in default_chars
+                                if isinstance(row, dict) and str(row.get("key")) not in keys
+                            ]
+                            if missing:
+                                payload = dict(payload)
+                                payload["characters"] = [*local_chars, *missing]
                     return payload
-            except (OSError, json.JSONDecodeError):
+            except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
                 pass
     return json.loads(_bundled_path(name).read_text(encoding="utf-8"))
 
@@ -63,6 +92,10 @@ def dataset_payload(key: str) -> Any:
 
 
 def validate_dataset_payload(key: str, payload: Any) -> None:
+    if key == "account_reference":
+        from .services.account_reference import validate_account_reference
+        validate_account_reference(payload)
+        return
     if key == "dolls":
         if not isinstance(payload, dict) or not payload or any(not str(k).isdigit() for k in payload):
             raise ValueError("인형 레퍼런스는 하나 이상의 숫자 ID를 키로 하는 JSON 객체여야 합니다.")
@@ -169,6 +202,19 @@ def program_version() -> dict[str, Any]:
 
 
 @lru_cache(maxsize=1)
+def account_reference() -> dict[str, Any]:
+    from .services.account_reference import empty_reference
+    try:
+        payload = _load("account_reference.json")
+        validate_dataset_payload("account_reference", payload)
+        if payload.get("source_table_version") != program_version().get("source_table_version"):
+            return empty_reference()
+        return payload
+    except (OSError, ValueError, TypeError):
+        return empty_reference()
+
+
+@lru_cache(maxsize=1)
 def program_remolding_catalog() -> dict[str, Any]:
     try:
         payload = _load("program_remolding_catalog.json")
@@ -254,6 +300,7 @@ def clear_caches() -> None:
         bundled_doll_display_names,
         program_dolls,
         program_version,
+        account_reference,
         program_remolding_catalog,
         remolding_rules,
         remolding_options,

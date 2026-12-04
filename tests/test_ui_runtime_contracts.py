@@ -46,7 +46,8 @@ def test_qt_keeps_heavy_optimizer_work_off_ui_thread():
     assert "QRunnable" in worker
     assert "QThreadPool.globalInstance" in remolding_recommendation
     assert "QThreadPool.globalInstance" in formation
-    assert "run_cancellable_worker(" in remolding_recommendation and "run_cancellable_worker(" in formation
+    assert "run_cancellable_worker(" in remolding_recommendation
+    assert "run_cancellable_progress_worker(" in formation or "run_cancellable_worker(" in formation
     assert "with Repository(db_path) as repo" in remolding_recommendation_jobs
     assert "with Repository(db_path) as repo" in formation_jobs
 
@@ -141,7 +142,10 @@ def test_qt_defers_page_refresh_and_owned_remolding_scoring():
     remolding_recommendation = _text("src/gfl2tool/qtui/pages/remolding_optimizer.py")
     jobs = _text("src/gfl2tool/qtui/jobs/remolding_optimizer.py")
     assert "page.set_active(True)" in main
-    assert "QTimer.singleShot(0, self._dispatch_refresh)" in base
+    assert "self._refresh_timer = QTimer(self)" in base
+    assert "self._refresh_timer.timeout.connect(self._dispatch_refresh)" in base
+    assert "self._refresh_timer.start(0)" in base
+    assert "self._refresh_timer.stop()" in base
     assert "def _start_owned_score" in remolding_recommendation
     assert "QTimer.singleShot(" in remolding_recommendation and "70," in remolding_recommendation
     assert "score_owned_remoldings(" in remolding_recommendation
@@ -221,7 +225,7 @@ def test_qt_workers_keep_python_wrappers_alive_until_finished():
     # All normal background jobs go through the lifetime-safe starter; the only
     # direct pool.start is the helper implementation itself.
     direct = [line for line in qtui.splitlines() if ".start(worker)" in line or ".start(w)" in line]
-    assert direct == ["    pool.start(worker)"]
+    assert [line.strip() for line in direct] == ["pool.start(worker)"]
 
 
 def test_qt_remolding_score_cancelled_jobs_are_not_cached():
@@ -311,7 +315,8 @@ def test_all_main_pages_use_deferred_refresh_lifecycle():
 def test_remolding_recommendation_cancels_hidden_owned_score_work():
     source = _text("src/gfl2tool/qtui/pages/remolding_optimizer.py")
     section = source.split("    def on_deactivated(self) -> None:", 1)[1].split("    def _filter", 1)[0]
-    assert "handle.cancel()" in section
+    assert "self._owned_job.cancel()" in section
+    assert "self._cancel_optimization()" in section
     assert "self._detail_serial += 1" in section
     assert "self._detail_render_token = None" in section
 
@@ -418,15 +423,15 @@ def test_tactic_doll_picker_supports_persistent_multi_selection_feedback():
 def test_data_import_workspace_keeps_bundle_backup_rest_and_manual_ocr_paths():
     data_sync = _text("src/gfl2tool/qtui/pages/data_sync.py")
     assert '"사용자 CSV 묶음 가져오기…"' in data_sync
-    assert '"GF2Tools 백업에서 복원…"' in data_sync
+    assert '"백업 · 복원 열기"' in data_sync
     assert '"프로그램 데이터 업데이트"' in data_sync
     assert '"오프라인 ZIP 가져오기…"' in data_sync
-    assert '"기본 다운로드 주소"' in data_sync
-    assert '"보조 다운로드 주소"' in data_sync
+    assert '"공식 API"' in data_sync
+    assert "보조 다운로드 주소" not in data_sync
     assert 'self.tabs.addTab(manual_tab, "수동으로 입력")' in data_sync
     assert 'manual_tabs.addTab(self.manual_entry, "직접 입력")' in data_sync
     assert 'manual_tabs.addTab(self.ocr_entry, "리몰딩 OCR")' in data_sync
-    assert data_sync.count('QLineEdit()') >= 2
+    assert "setToolTip(DEFAULT_STATIC_API_URL)" in data_sync
     assert "mitmproxy" not in data_sync
 
 
@@ -463,7 +468,8 @@ def test_v069_remolding_tree_uses_qtreewidgetitem_span_api_and_inventory_exposes
     assert "setFirstItemColumnSpanned" not in grouped
     assert "group.setFirstColumnSpanned(True)" in grouped
     for label, key in (("무기", "weapons"), ("공용키", "common_keys"), ("고유키", "fixed_keys"), ("도약키", "expansion_keys")):
-        assert f'self.kind.addItem("{label}", "{key}")' in inventory
+        assert f'("{label}", "{key}")' in inventory
+    assert 'self.kind.setTabData(self.kind.addTab(label), key)' in inventory
     assert '"weapons": (' in inventory
     assert '"common_keys": (' in inventory
     assert '"fixed_keys": (' in inventory
@@ -475,8 +481,8 @@ def test_v069_remolding_tree_uses_qtreewidgetitem_span_api_and_inventory_exposes
 def test_v071_tactic_image_review_supports_inline_ocr_correction():
     review = _text("src/gfl2tool/qtui/dialogs/tactic_image_import.py")
     assert 'QLabel("OCR 결과 바로 수정")' in review
-    assert 'self.marker_table = QTableWidget(0, 3)' in review
-    assert '["종류", "위치", "OCR 표기"]' in review
+    assert 'self.marker_table = QTableWidget(0, 7)' in review
+    assert '["종류", "행", "열", "가로", "세로", "표기", "삭제"]' in review
     assert 'self.cycle_edit = QPlainTextEdit()' in review
     assert 'self.result.tactic.steps[index].cycle = self.cycle_edit.toPlainText()[:2000]' in review
     assert 'marker.label = str(text or "")[:24] or "?"' in review
@@ -494,3 +500,187 @@ def test_v071_formation_preview_is_visible_before_save_and_warns_on_close():
 
 
 
+
+
+def _lazy_navigation_harness():
+    """Execute the actual navigation methods with stand-ins for Qt widgets."""
+    import ast
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    tree = ast.parse(_text("src/gfl2tool/qtui/mainwindow.py"))
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MainWindow")
+    methods = [node for node in cls.body if isinstance(node, ast.FunctionDef)
+               and node.name in {"_ensure_page", "show_page", "_finish_page_open", "_finish_pending_page"}]
+    namespace = {"show_error": Mock()}
+    exec(compile(ast.Module(body=methods, type_ignores=[]), "mainwindow-navigation", "exec"), namespace)
+
+    def make_page():
+        page = SimpleNamespace(
+            refreshFailed=Mock(), navigateRequested=Mock(), dataChanged=Mock(),
+            userBundleImported=Mock(), on_user_bundle_imported=Mock(),
+            invalidate_cache=Mock(), request_refresh=Mock(),
+            apply_runtime_settings=Mock(), deleteLater=Mock(), page_active=False,
+        )
+        def activate(active):
+            page.page_active = active
+        page.set_active = Mock(side_effect=activate)
+        return page
+
+    dashboard = make_page()
+    dashboard.page_active = True
+    window = SimpleNamespace(
+        pages={"dashboard": dashboard}, _page_factories={"dashboard": Mock(), "inventory": Mock(side_effect=make_page)},
+        _close_prepared=False, _applied_theme="light", current_page="dashboard",
+        nav={"dashboard": Mock(), "inventory": Mock()},
+        stack=SimpleNamespace(addWidget=Mock(), currentWidget=Mock(return_value=dashboard), setCurrentWidget=Mock()),
+        _page_refresh_failed=Mock(), _shared_data_changed=Mock(), _maybe_start_auto_backup=Mock(),
+    )
+    window._ensure_page = lambda key: namespace["_ensure_page"](window, key)
+    window._finish_page_open = lambda key: namespace["_finish_page_open"](window, key)
+    window._finish_pending_page = lambda key, serial: namespace["_finish_pending_page"](window, key, serial)
+    window.show_page = lambda key: namespace["show_page"](window, key)
+    return window, make_page, namespace["show_error"]
+
+
+def test_lazy_navigation_creates_once_and_reuses_state():
+    window, _, error = _lazy_navigation_harness()
+    assert set(window.pages) == {"dashboard"}
+    window.show_page("inventory")
+    page = window.pages["inventory"]
+    assert page.page_active
+    assert not window.pages["dashboard"].page_active
+    page.apply_runtime_settings.assert_called_once_with()
+    window.stack.currentWidget.return_value = page
+    window.show_page("inventory")
+    page.request_refresh.assert_called_once_with()
+    window.show_page("dashboard")
+    window.show_page("inventory")
+    window._page_factories["inventory"].assert_called_once_with()
+    window.stack.addWidget.assert_called_once_with(page)
+    page.refreshFailed.connect.assert_called_once()
+    error.assert_not_called()
+
+
+def test_lazy_navigation_failure_preserves_active_page_and_can_retry():
+    window, make_page, error = _lazy_navigation_harness()
+    broken = make_page()
+    broken.apply_runtime_settings.side_effect = RuntimeError("failed settings")
+    window._page_factories["inventory"].side_effect = [broken, make_page()]
+    window.show_page("inventory")
+    assert window.current_page == "dashboard"
+    assert window.pages["dashboard"].page_active
+    assert "inventory" not in window.pages
+    broken.deleteLater.assert_called_once_with()
+    window.nav["dashboard"].setChecked.assert_called_once_with(True)
+    window.stack.addWidget.assert_not_called()
+    error.assert_called_once()
+    window.show_page("inventory")
+    assert window.current_page == "inventory"
+    assert window.pages["inventory"].page_active
+
+
+def test_lazy_navigation_preserves_import_and_checklist_signal_routes():
+    window, make_page, _ = _lazy_navigation_harness()
+    window.pages["affinity"] = make_page()
+    for key in ("data_sync", "checklist"):
+        window._page_factories[key] = make_page
+    data_sync = window._ensure_page("data_sync")
+    data_sync.userBundleImported.connect.assert_any_call(window.pages["affinity"].on_user_bundle_imported)
+    data_sync.userBundleImported.connect.call_args_list[1].args[0]()
+    window._maybe_start_auto_backup.assert_called_once_with(reason="user-import")
+    checklist = window._ensure_page("checklist")
+    checklist.dataChanged.connect.assert_called_once_with(window.pages["dashboard"].invalidate_cache)
+
+
+def test_lazy_navigation_does_not_create_pages_during_shutdown_or_unknown_route():
+    window, _, error = _lazy_navigation_harness()
+    window.show_page("missing")
+    window._close_prepared = True
+    window.show_page("inventory")
+    window._page_factories["inventory"].assert_not_called()
+    assert set(window.pages) == {"dashboard"}
+    error.assert_not_called()
+
+
+def test_lazy_navigation_initial_pages_and_accessible_focus_contract():
+    import ast
+    main = _text("src/gfl2tool/qtui/mainwindow.py")
+    tree = ast.parse(main)
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MainWindow")
+    build = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "_build_ui")
+    eager = next(node for node in ast.walk(build) if isinstance(node, ast.For)
+                 and any(isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "_ensure_page"
+                         for call in ast.walk(node)))
+    assert ast.literal_eval(eager.iter) == ("dashboard", "affinity", "data_sync", "backup")
+    assert 'button.setAccessibleName(label)' in main
+    assert 'self.background_activity_progress.setAccessibleName(' in main
+    from gfl2tool.qtui import theme
+    original = theme.active_theme()
+    try:
+        for name, _ in theme.theme_choices():
+            theme.set_active_theme(name)
+            css = theme.stylesheet()
+            assert "QPushButton#NavButton:focus" in css
+            assert f"border-color: {theme.INFO}" in css.split("QPushButton#NavButton:focus", 1)[1].split("}", 1)[0]
+            assert "border-left: 3px solid" in css.split("QPushButton#NavButton:checked:focus", 1)[1].split("}", 1)[0]
+    finally:
+        theme.set_active_theme(original)
+
+
+def test_native_lazy_navigation_smoke(monkeypatch, tmp_path):
+    import pytest
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    qt = pytest.importorskip("PySide6.QtWidgets")
+    from PySide6.QtCore import QSettings
+    from gfl2tool.qtui import mainwindow as module
+    from gfl2tool.qtui.app_settings import AppSettings
+    app = qt.QApplication.instance() or qt.QApplication([])
+    settings = AppSettings(QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(module, "AppSettings", lambda: settings)
+    monkeypatch.setattr(module.MainWindow, "_initialize_startup_updates", lambda self: None)
+    monkeypatch.setattr(module.MainWindow, "_maybe_start_auto_backup", lambda self, **kw: None)
+    window = module.MainWindow(tmp_path / "data" / "gfl2.db")
+    try:
+        assert set(window.pages) == {"dashboard", "affinity", "data_sync", "backup"}
+        assert window.stack.count() == 5
+        window.show_page("checklist")
+        assert window.stack.currentWidget() is window._loading_page
+        assert "checklist" not in window.pages
+        window._finish_pending_page("checklist", window._page_request_serial)
+        page = window.pages["checklist"]
+        assert window.stack.currentWidget() is page
+        window.show_page("dashboard")
+        window.show_page("checklist")
+        assert window.pages["checklist"] is page
+        assert window.stack.count() == 6
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_ui_packages_defer_public_exports_in_fresh_process():
+    import subprocess
+    import sys
+    import os
+    code = '''
+import sys
+from types import ModuleType
+from gfl2tool.qtui import pages, dialogs
+for package, child, export in [(pages, "inventory", "InventoryPage"),
+                               (dialogs, "formation_optimize", "FormationOptimizeDialog")]:
+    prefix = package.__name__ + "."
+    assert not any(name.startswith(prefix) for name in sys.modules)
+    assert export in package.__all__ and export in dir(package)
+    module = ModuleType(prefix + child)
+    fake_class = type(export, (), {})
+    setattr(module, export, fake_class)
+    sys.modules[module.__name__] = module
+    assert getattr(package, export) is fake_class
+    assert package.__dict__[export] is fake_class
+    assert getattr(package, export) is fake_class
+    assert not hasattr(package, "MissingExport")
+assert "PySide6" not in sys.modules
+'''
+    env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+    subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, check=True)

@@ -5,10 +5,10 @@ import os
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, TextIO
+from typing import Any, IO, Iterator, TextIO
 
 
-def _flush_and_sync(handle: TextIO, *, durable: bool) -> None:
+def _flush_and_sync(handle: IO[Any], *, durable: bool) -> None:
     handle.flush()
     if durable:
         os.fsync(handle.fileno())
@@ -36,26 +36,14 @@ def _fsync_parent(path: Path) -> None:
 
 
 @contextmanager
-def atomic_text_writer(
-    path: str | Path,
-    *,
-    encoding: str = "utf-8",
-    newline: str | None = None,
-    durable: bool = True,
-) -> Iterator[TextIO]:
-    """Yield a same-directory temporary text file and replace *path* on success.
-
-    The destination is never truncated until the temporary file has been fully
-    flushed (and fsynced when ``durable`` is true). An exception removes only
-    the temporary file, leaving an existing destination byte-for-byte intact.
-    """
-    target = Path(path)
+def _atomic_writer(target: Path, mode: str, *, durable: bool, **kwargs) -> Iterator[IO[Any]]:
+    """Common text/binary staging and cleanup, including interrupted writes."""
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     tmp = Path(tmp_name)
-    handle: TextIO | None = None
+    handle = None
     try:
-        handle = os.fdopen(fd, "w", encoding=encoding, newline=newline)
+        handle = os.fdopen(fd, mode, **kwargs)
         fd = -1
         yield handle
         _flush_and_sync(handle, durable=durable)
@@ -64,7 +52,7 @@ def atomic_text_writer(
         os.replace(tmp, target)
         if durable:
             _fsync_parent(target)
-    except Exception:
+    except BaseException:
         if handle is not None:
             try:
                 handle.close()
@@ -76,39 +64,29 @@ def atomic_text_writer(
             except OSError:
                 pass
         try:
-            tmp.unlink()
-        except FileNotFoundError:
+            tmp.unlink(missing_ok=True)
+        except OSError:
             pass
         raise
 
+
+@contextmanager
+def atomic_text_writer(
+    path: str | Path,
+    *,
+    encoding: str = "utf-8",
+    newline: str | None = None,
+    durable: bool = True,
+) -> Iterator[TextIO]:
+    """Replace the destination only after the temporary file is flushed."""
+    with _atomic_writer(Path(path), "w", durable=durable, encoding=encoding, newline=newline) as handle:
+        yield handle
 
 
 def atomic_write_bytes(path: str | Path, data: bytes, *, durable: bool = True) -> Path:
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            fd = -1
-            handle.write(data)
-            handle.flush()
-            if durable:
-                os.fsync(handle.fileno())
-        os.replace(tmp, target)
-        if durable:
-            _fsync_parent(target)
-    except Exception:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            tmp.unlink()
-        except FileNotFoundError:
-            pass
-        raise
+    with _atomic_writer(target, "wb", durable=durable) as handle:
+        handle.write(data)
     return target
 
 

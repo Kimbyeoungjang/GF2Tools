@@ -12,5 +12,19 @@ dist/
 # Local generated runtime (never commit/package)
 .gfl2_runtime/
 .venv*/
-.idea
-release/
+
+# Locally supplied font; do not commit or include in source archives
+src/gfl2tool/resources/fonts/*.ttf
+
+# Local account data, API caches and backup artifacts
+data/
+*.log
+gfl2_user_csv_bundle*.zip
+gfl2_packet_backup/
+gfl2_packet_diagnostics*.zip
+
+# Persistent local process locks and updater staging
+.gfl2_update/
+
+# Private development records (never commit or distribute)
+/internal/

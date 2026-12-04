@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +27,7 @@ def _source_version() -> str:
 
     try:
         tree = ast.parse(VERSION_FILE.read_text(encoding="utf-8"), filename=str(VERSION_FILE))
-    except (OSError, SyntaxError):
+    except (OSError, SyntaxError, ValueError):
         return "unknown"
     for node in tree.body:
         if not isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -41,7 +42,7 @@ def _source_version() -> str:
 
 
 APP_VERSION = _source_version()
-RUNTIME_PREFIX = "env-v400"
+RUNTIME_PREFIX = "env-v401"
 RUNTIME_ROOT = ROOT / ".gfl2_runtime"
 CURRENT_FILE = RUNTIME_ROOT / "current.txt"
 BOOTSTRAP_LOG = RUNTIME_ROOT / "bootstrap.log"
@@ -63,23 +64,22 @@ def _sha256_file(path: Path) -> str:
 
 
 def _managed_relative_path(raw: object) -> str | None:
-    rel = str(raw).replace("\\", "/").strip("/")
-    if not rel:
+    if not isinstance(raw, str) or not raw:
         return None
-    parts = Path(rel).parts
-    if ".." in parts or "." in parts:
+    rel = raw.replace("\\", "/")
+    parts = rel.split("/")
+    if any(not part or part in (".", "..") or part.endswith((" ", "."))
+           or any(c in part for c in ':<>"|?*') or any(ord(c) < 32 for c in part)
+           for part in parts):
         return None
-    first = parts[0] if parts else ""
-    if Path(rel).is_absolute() or ":" in first:
-        return None
-    return Path(*parts).as_posix()
+    return "/".join(parts)
 
 
 def _quarantine_stale_sources(paths: list[str]) -> list[str]:
     """Move files outside the current release ownership set out of the source tree."""
 
     failures: list[str] = []
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    stamp = str(time.time_ns())
     for raw in paths:
         rel = _managed_relative_path(raw)
         if rel is None:
@@ -94,6 +94,8 @@ def _quarantine_stale_sources(paths: list[str]) -> list[str]:
         target = RUNTIME_ROOT / "stale-source" / stamp / rel
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                raise OSError("quarantine target already exists")
             os.replace(source, target)
             log(f"[GFL2 Tools] Moved stale source file aside: {rel}")
         except OSError as exc:
@@ -106,6 +108,15 @@ def _source_manifest_fingerprint() -> str:
         return hashlib.sha256(SOURCE_MANIFEST.read_bytes()).hexdigest()
     except OSError:
         return APP_VERSION
+
+
+def _read_marker(path: Path) -> dict:
+    """Disposable runtime state is never authoritative if malformed."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def prepare_source_bytecode() -> bool:
@@ -129,10 +140,7 @@ def prepare_source_bytecode() -> bool:
 
     fingerprint = _source_manifest_fingerprint()
     marker = RUNTIME_ROOT / SOURCE_BYTECODE_MARKER
-    try:
-        payload = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        payload = {}
+    payload = _read_marker(marker)
     if payload.get("version") == APP_VERSION and payload.get("manifest_sha256") == fingerprint:
         return True
 
@@ -202,17 +210,21 @@ def source_tree_consistent() -> bool:
 
     try:
         payload = json.loads(SOURCE_MANIFEST.read_text(encoding="utf-8"))
-        manifest_schema = int(payload.get("schema") or 0)
+        if not isinstance(payload, dict):
+            raise ValueError("manifest must be an object")
+        manifest_schema = payload.get("schema")
         expected_version = str(payload.get("version") or "")
         files = payload.get("files")
         owned_raw = payload.get("owned")
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         log(f"[GFL2 Tools] Release source manifest is unreadable: {exc}")
         return False
     if (
-        manifest_schema != SOURCE_MANIFEST_SCHEMA
+        type(manifest_schema) is not int
+        or manifest_schema != SOURCE_MANIFEST_SCHEMA
         or expected_version != APP_VERSION
         or not isinstance(files, dict)
+        or not files
         or (owned_raw is not None and not isinstance(owned_raw, list))
     ):
         log("[GFL2 Tools] Release source manifest does not match this source tree.")
@@ -226,6 +238,9 @@ def source_tree_consistent() -> bool:
         rel_text = _managed_relative_path(rel)
         if rel_text is None:
             mismatches.append(f"invalid managed path: {rel}")
+            continue
+        if not isinstance(expected_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
+            mismatches.append(f"invalid hash: {rel_text}")
             continue
         tracked.add(rel_text)
         path = ROOT / rel_text
@@ -241,7 +256,7 @@ def source_tree_consistent() -> bool:
             mismatches.append(f"outdated/modified: {rel_text}")
 
     owned: set[str] = set(tracked)
-    managed_roots = ("src/gfl2tool",)
+    managed_roots = ("src/gfl2tool", "src/gf2_account_import")
     if isinstance(owned_raw, list):
         for raw in owned_raw:
             rel = _managed_relative_path(raw)
@@ -249,7 +264,7 @@ def source_tree_consistent() -> bool:
                 mismatches.append(f"invalid owned path: {raw}")
                 continue
             owned.add(rel)
-        managed_roots = ("src/gfl2tool", "tests", "docs", "schemas")
+        managed_roots = ("src/gfl2tool", "src/gf2_account_import", "tests", "docs", "schemas")
 
     stale_package_files: list[str] = []
     for root_name in managed_roots:
@@ -265,7 +280,8 @@ def source_tree_consistent() -> bool:
             rel = rel_path.as_posix()
             if rel not in owned:
                 stale_package_files.append(rel)
-    mismatches.extend(_quarantine_stale_sources(stale_package_files))
+    if not mismatches:
+        mismatches.extend(_quarantine_stale_sources(stale_package_files))
 
     if not mismatches:
         return True
@@ -469,8 +485,9 @@ print("GFL2_PROBE=" + json.dumps(results, ensure_ascii=False))
             stderr=subprocess.STDOUT,
             text=True,
             errors="replace",
+            timeout=30,
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return {"bootstrap": {"ok": False, "version": "", "path": str(py), "error": str(exc)}}
 
     raw = result.stdout or ""
@@ -486,7 +503,7 @@ print("GFL2_PROBE=" + json.dumps(results, ensure_ascii=False))
         if line.startswith(marker):
             payload = line[len(marker):]
             break
-    if payload is None:
+    if payload is None or result.returncode != 0:
         return {
             "bootstrap": {
                 "ok": False,
@@ -497,13 +514,15 @@ print("GFL2_PROBE=" + json.dumps(results, ensure_ascii=False))
         }
     try:
         decoded = json.loads(payload)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         return {"bootstrap": {"ok": False, "version": "", "path": str(py), "error": f"invalid probe output: {exc}"}}
-    return decoded if isinstance(decoded, dict) else {}
+    if not isinstance(decoded, dict) or any(not isinstance(item, dict) for item in decoded.values()):
+        return {}
+    return decoded
 
 
 def _probe_ok(probe: dict[str, dict[str, str | bool]], names: tuple[str, ...]) -> bool:
-    return all(bool(probe.get(name, {}).get("ok")) for name in names)
+    return all(probe.get(name, {}).get("ok") is True for name in names)
 
 
 def _log_probe_failures(probe: dict[str, dict[str, str | bool]], names: tuple[str, ...]) -> None:
@@ -527,11 +546,14 @@ def verify_core(env_dir: Path) -> bool:
 def read_current() -> Path | None:
     try:
         name = CURRENT_FILE.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeError):
         return None
-    if not name or Path(name).name != name:
+    if not re.fullmatch(re.escape(RUNTIME_PREFIX) + r"(?:-[A-Za-z0-9_-]+)?", name):
         return None
-    return RUNTIME_ROOT / name
+    candidate = RUNTIME_ROOT / name
+    if candidate.is_symlink():
+        return None
+    return candidate
 
 
 def set_current(env_dir: Path) -> None:
@@ -562,7 +584,9 @@ def reusable_runtimes(*, exclude: Path | None = None) -> list[Path]:
         candidates = [
             path
             for path in RUNTIME_ROOT.glob(f"{RUNTIME_PREFIX}*")
-            if path.is_dir() and path != exclude and runtime_python(path).is_file()
+            if path.is_dir() and not path.is_symlink() and path != exclude
+            and re.fullmatch(re.escape(RUNTIME_PREFIX) + r"(?:-[A-Za-z0-9_-]+)?", path.name)
+            and runtime_python(path).is_file()
         ]
     except OSError:
         return []
@@ -618,6 +642,50 @@ def install_core(env_dir: Path) -> bool:
         log(f"[GFL2 Tools] Detailed verification log: {CORE_VERIFY_LOG}")
         return False
     return True
+
+def ensure_optional_optimizer(env_dir: Path, *, force: bool = False) -> bool:
+    """Best-effort install, once per version; failures never disable the GUI.
+
+    Core dependencies intentionally stay independent. Returning a cached
+    failure avoids attempting network pip installs on every application launch.
+    """
+    marker = RUNTIME_ROOT / "optimizer-install.json"
+    if not force:
+        state = _read_marker(marker)
+        if (state.get("version") == APP_VERSION and state.get("runtime") == str(env_dir)
+                and type(state.get("installed")) is bool):
+            return state["installed"]
+    py = runtime_python(env_dir)
+    try:
+        probe = subprocess.run([str(py), "-c", "import ortools.sat.python.cp_model"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=12, cwd=ROOT, env=app_env())
+        installed = probe.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        installed = False
+    if not installed:
+        req = project_requirements(optional_group="optimization")
+        if req:
+            log("[GFL2 Tools] Preparing optional exact optimizer...")
+            try:
+                res = subprocess.run(
+                    [str(py), "-m", "pip", "install", "--disable-pip-version-check",
+                     "--retries", "0", "--timeout", "4", *req],
+                    cwd=ROOT, env=app_env(), timeout=45,
+                )
+                installed = res.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                installed = False
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"version": APP_VERSION, "runtime": str(env_dir),
+                                      "installed": installed}), encoding="utf-8")
+    except OSError:
+        pass
+    if not installed:
+        log("[GFL2 Tools] Optional optimizer unavailable; normal allocation remains usable.")
+    return installed
+
 
 def _ocr_failure(message: str) -> None:
     try:
@@ -692,10 +760,7 @@ def install_ocr(*, repair: bool = False) -> bool:
             OCR_FAIL_MARKER.unlink()
         return True
     if OCR_FAIL_MARKER.is_file() and not repair:
-        try:
-            payload = json.loads(OCR_FAIL_MARKER.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            payload = {}
+        payload = _read_marker(OCR_FAIL_MARKER)
         if str(payload.get("version") or "") == APP_VERSION:
             log("[GFL2 Tools] Previous OCR setup failed for this release; skipping repeated install attempt.")
             log("[GFL2 Tools] Use the OCR tab's repair button to retry.")
@@ -842,36 +907,49 @@ def main() -> int:
     parser.add_argument("--repair-ocr", action="store_true")
     parser.add_argument("--reset", action="store_true")
     parser.add_argument("--no-launch", action="store_true")
+    parser.add_argument("--install-optimizer", action="store_true")
     args = parser.parse_args()
 
-    print(f"[GFL2 Tools] Bootstrap v{APP_VERSION}")
-    if not source_tree_consistent():
-        return 1
-    if not prepare_source_bytecode():
-        return 1
-    if not supported_base_python():
-        print("[GFL2 Tools] Python 3.11 - 3.13 64-bit is required.")
-        print(f"[GFL2 Tools] Current interpreter: {sys.executable} / {sys.version.split()[0]}")
-        return 1
+    from src.gfl2tool.runtime_paths import SessionBusy, installation_session
+    try:
+        with installation_session(ROOT):
+            if (ROOT / ".gfl2_update/active-update.json").exists():
+                print("[GFL2 Tools] Interrupted update. Close other instances and run:")
+                print('python .gfl2_update/recover-update.py --root . --recover-only')
+                return 1
+            print(f"[GFL2 Tools] Bootstrap v{APP_VERSION}")
+            if not source_tree_consistent():
+                return 1
+            if not prepare_source_bytecode():
+                return 1
+            if not supported_base_python():
+                print("[GFL2 Tools] Python 3.11 - 3.13 64-bit is required.")
+                print(f"[GFL2 Tools] Current interpreter: {sys.executable} / {sys.version.split()[0]}")
+                return 1
 
-    if args.reset:
-        return reset_runtime()
-    if args.repair_ocr:
-        return repair_ocr()
+            if args.reset:
+                return reset_runtime()
+            if args.repair_ocr:
+                return repair_ocr()
 
-    env_dir = ensure_runtime()
-    # ensure_runtime() only returns an environment after verify_core() succeeded
-    # (or immediately after install_core(), which performs the same verification).
-    # Re-importing PySide6/Pillow here made every normal launch pay that startup
-    # cost twice without increasing safety.
-    if env_dir is None:
-        log("[GFL2 Tools] Could not prepare the core runtime.")
+            env_dir = ensure_runtime()
+            # ensure_runtime() only returns an environment after verify_core() succeeded
+            # (or immediately after install_core(), which performs the same verification).
+            # Re-importing PySide6/Pillow here made every normal launch pay that startup
+            # cost twice without increasing safety.
+            if env_dir is None:
+                log("[GFL2 Tools] Could not prepare the core runtime.")
+                return 1
+            if args.install_optimizer or not args.no_launch:
+                ensure_optional_optimizer(env_dir, force=args.install_optimizer)
+            ocr_ok = install_ocr(repair=False)
+            if not ocr_ok:
+                log("[GFL2 Tools] OCR support is currently unavailable; manual entry and file synchronization remain usable.")
+            if args.no_launch:
+                return 0
+    except SessionBusy as exc:
+        print(f"[GFL2 Tools] {exc}")
         return 1
-    ocr_ok = install_ocr(repair=False)
-    if not ocr_ok:
-        log("[GFL2 Tools] OCR support is currently unavailable; manual entry and file synchronization remain usable.")
-    if args.no_launch:
-        return 0
     return launch_gui(env_dir)
 
 

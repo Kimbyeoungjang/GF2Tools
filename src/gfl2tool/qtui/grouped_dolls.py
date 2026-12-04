@@ -31,6 +31,11 @@ class _ElementSectionProxy(DollFilterProxy):
         if model is None:
             return False
         entry = model.data(model.index(source_row, 0, source_parent), ENTRY_ROLE) or {}
+        category = str(entry.get("roster_category") or "owned")
+        if category in ("unowned", "upcoming"):
+            return self.section_element == "__" + category + "__"
+        if self.section_element in ("__unowned__", "__upcoming__"):
+            return False
         element = str(entry.get("element_type") or "")
         if self.section_element is None:
             return element not in ELEMENT_ORDER
@@ -124,6 +129,7 @@ class ElementGroupedDollView(QWidget):
         self.text_scale = max(0.85, min(1.3, float(text_scale)))
         self.element_names = dict(element_names or {})
         self._visible_element = ""
+        self._filter_state = None
         self._sections: dict[str, QWidget] = {}
         self._proxies: dict[str, DollFilterProxy] = {}
         self._views: dict[str, _AutoHeightDollListView] = {}
@@ -152,6 +158,8 @@ class ElementGroupedDollView(QWidget):
         for element in ELEMENT_ORDER:
             self._add_section(element, size, grid)
         self._add_section("__unknown__", size, grid)
+        self._add_section("__unowned__", size, grid)
+        self._add_section("__upcoming__", size, grid)
 
         self.empty = QLabel("조건에 맞는 인형이 없습니다.")
         self.empty.setObjectName("Muted")
@@ -173,6 +181,7 @@ class ElementGroupedDollView(QWidget):
             if section_element is None
             else str(self.element_names.get(element, element))
         )
+        label_text = {"__unowned__": "보유하지 않은 인형", "__upcoming__": "출시 예정"}.get(element, label_text)
         label = QLabel(label_text)
         label.setObjectName("ElementGroupTitle")
         label.setStyleSheet(
@@ -226,23 +235,29 @@ class ElementGroupedDollView(QWidget):
         favorites_only: bool = False,
         allowed_character_keys: set[str] | frozenset[str] | None = None,
     ) -> None:
-        self._visible_element = str(visible_element or "")
+        state = (query.strip().casefold(), factor, str(visible_element or ""), bool(favorites_only),
+                 None if allowed_character_keys is None else frozenset(allowed_character_keys))
+        if state == self._filter_state:
+            return
+        self._visible_element = state[2]
         for proxy in self._proxies.values():
             proxy.set_filters(
                 query=query,
                 factor=factor,
-                element="",
+                element=self._visible_element if proxy.section_element in ("__unowned__", "__upcoming__") else "",
                 favorites_only=favorites_only,
                 allowed_character_keys=allowed_character_keys,
             )
         self.refresh_sections()
+        self._filter_state = state
 
     def refresh_sections(self, *_args) -> None:
         visible_count = 0
         for element, section in self._sections.items():
             proxy = self._proxies[element]
             visible = (
-                (not self._visible_element or self._visible_element == element)
+                (not self._visible_element or self._visible_element == element
+                 or element in ("__unowned__", "__upcoming__"))
                 and proxy.rowCount() > 0
             )
             section.setVisible(visible)

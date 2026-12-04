@@ -16,9 +16,11 @@ def test_tactic_overlay_is_single_instance_and_delete_on_close():
     assert 'stateSaved.emit(self.tactic.tactic_id, self._state())' in overlay
 
 
-def test_remolding_calculation_method_is_top_button_not_detail_tab():
+def test_remolding_calculation_method_is_top_menu_not_detail_tab():
     source = (ROOT / "src/gfl2tool/qtui/pages/remolding_optimizer.py").read_text(encoding="utf-8")
-    assert 'QPushButton("계산 방식")' in source
+    assert 'settings_button.setText("배치 설정")' in source
+    assert 'self.calculation_method_btn = menu.addAction("계산 방식")' in source
+    assert 'self.calculation_method_btn.triggered.connect(self._open_calculation_method)' in source
     assert 'setWindowTitle("리몰딩 최적화 · 계산 방식")' in source
     assert 'tabs.addTab(page, "계산 방식")' not in source
 

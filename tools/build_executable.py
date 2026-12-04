@@ -42,6 +42,8 @@ def sha256(path: Path) -> str:
 def _require_windows_x64() -> None:
     if os.name != "nt":
         raise RuntimeError("Windows EXE 릴리스는 Windows에서 build_release.bat으로 빌드해야 합니다.")
+    if not (3, 11) <= sys.version_info[:2] < (3, 14):
+        raise RuntimeError("Windows EXE 빌드는 Python 3.11~3.13을 지원합니다.")
     if platform.machine().lower() not in {"amd64", "x86_64"} or sys.maxsize <= 2**32:
         raise RuntimeError("GF2Tools 공식 EXE는 64-bit Windows/Python 빌드만 지원합니다.")
 
@@ -93,7 +95,7 @@ def _copy_dist_license(distribution_name: str, target: Path) -> bool:
         source = Path(dist.locate_file(rel))
         if not source.is_file():
             continue
-        safe = f"{distribution_name}-{Path(rel_text).name}"
+        safe = f"{distribution_name}-{hashlib.sha256(rel_text.encode()).hexdigest()[:12]}-{Path(rel_text).name}"
         shutil.copy2(source, target / safe)
         copied = True
     return copied
@@ -106,8 +108,9 @@ def _collect_licenses(bundle: Path) -> None:
     shutil.copy2(ROOT / "licenses" / "Pillow-LICENSE.txt", target / "Pillow-LICENSE.txt")
     shutil.copy2(ROOT / "licenses" / "Apache-2.0.txt", target / "Tesseract-Apache-2.0.txt")
     shutil.copy2(ROOT / "licenses" / "Pretendard-OFL-1.1.txt", target / "Pretendard-OFL-1.1.txt")
+    shutil.copy2(ROOT / "licenses" / "GF2_ACCOUNT_IMPORT_LICENSE.txt", target / "GF2_ACCOUNT_IMPORT_LICENSE.txt")
 
-    for dist_name in ("PySide6-Essentials", "shiboken6", "PyInstaller"):
+    for dist_name in ("PySide6-Essentials", "shiboken6", "Pillow", "PyInstaller", "ortools", "numpy", "pandas", "protobuf", "absl-py", "immutabledict", "typing-extensions", "python-dateutil", "pytz", "tzdata", "six"):
         _copy_dist_license(dist_name, target)
 
     python_license_candidates = [
@@ -148,7 +151,7 @@ def _bundle_ocr(bundle: Path) -> None:
 def _write_binary_manifest(bundle: Path, version: str) -> Path:
     files: dict[str, str] = {}
     for path in sorted(bundle.rglob("*")):
-        if not path.is_file() or path.name == BINARY_MANIFEST:
+        if not path.is_file() or path == bundle / BINARY_MANIFEST:
             continue
         files[path.relative_to(bundle).as_posix()] = sha256(path)
     payload = {
@@ -167,19 +170,21 @@ def _write_binary_manifest(bundle: Path, version: str) -> Path:
 
 
 def _zip_bundle(bundle: Path, release_dir: Path, version: str) -> tuple[Path, Path, Path]:
-    archive = release_dir / f"GF2Tools-v{version}-win64.zip"
-    checksum = release_dir / f"GF2Tools-v{version}-win64.sha256"
-    release_manifest = release_dir / f"GF2Tools-v{version}-win64.release.json"
-    archive.unlink(missing_ok=True)
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=7) as zf:
-        for path in sorted(bundle.rglob("*")):
-            if path.is_file():
-                zf.write(path, path.relative_to(bundle).as_posix())
-    digest = sha256(archive)
-    checksum.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
-    release_manifest.write_text(
-        json.dumps(
-            {
+    names = (f"GF2Tools-v{version}-win64.zip", f"GF2Tools-v{version}-win64.sha256",
+             f"GF2Tools-v{version}-win64.release.json")
+
+    def prepare(stage: Path) -> None:
+        archive, checksum, release_manifest = (stage / name for name in names)
+        hashes = json.loads((bundle / BINARY_MANIFEST).read_text(encoding="utf-8"))["files"]
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=7) as zf:
+            for path in sorted(bundle.rglob("*")):
+                if path.is_file():
+                    zf.write(path, path.relative_to(bundle).as_posix())
+        package_release.verify_archive(archive, set(hashes) | {BINARY_MANIFEST}, BINARY_MANIFEST, hashes)
+        digest = sha256(archive)
+        checksum.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+        release_manifest.write_text(
+            json.dumps({
                 "schema": 1,
                 "kind": "windows-binary",
                 "version": version,
@@ -187,19 +192,22 @@ def _zip_bundle(bundle: Path, release_dir: Path, version: str) -> tuple[Path, Pa
                 "sha256": digest,
                 "entrypoint": "GF2Tools.exe",
                 "binary_manifest": BINARY_MANIFEST,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ) + "\n",
-        encoding="utf-8",
-    )
+            }, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    archive, checksum, release_manifest = package_release.stage_release(release_dir, names, prepare)
     return archive, checksum, release_manifest
 
 
 def build(output: Path, *, skip_tests: bool = False) -> dict[str, str]:
     _require_windows_x64()
     version = package_release.package_version()
-    report = package_release.audit(version)
+    # Direct CLI builds also prepare the OFL resource before the release audit.
+    from install_pretendard import DESTINATION, ensure_font, validate_font
+    ensure_font()
+    report = package_release.audit(version, require_font=True)
+    validate_font(DESTINATION.read_bytes())
     if report["failures"]:
         raise RuntimeError(json.dumps(report, ensure_ascii=False, indent=2))
     package_release.refresh_source_manifest(version)
@@ -216,6 +224,20 @@ def build(output: Path, *, skip_tests: bool = False) -> dict[str, str]:
     shutil.rmtree(bundle_root, ignore_errors=True)
     output.mkdir(parents=True, exist_ok=True)
 
+    assets = work / "approved-assets"
+    asset_roots = ("gfl2tool/reference_data", "gfl2tool/resources",
+                   "gf2_account_import/static_tables", "gf2_account_import/static_achievements")
+    for source in package_release.release_files():
+        rel = source.relative_to(ROOT).as_posix()
+        if any(rel.startswith(f"src/{name}/") for name in asset_roots):
+            target = assets / rel.removeprefix("src/")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+    font_target = assets / "gfl2tool/resources/fonts/PretendardVariable.ttf"
+    font_target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(DESTINATION, font_target)
+    asset_args = [arg for name in asset_roots for arg in
+                  ("--add-data", f"{assets / name}{os.pathsep}{name}")]
     version_file = _version_file(version, work / "version_info.txt")
     main_dist = work / "main-dist"
     main_work = work / "main-work"
@@ -229,8 +251,9 @@ def build(output: Path, *, skip_tests: bool = False) -> dict[str, str]:
         "--specpath", str(work / "spec"),
         "--version-file", str(version_file),
         "--collect-submodules", "PySide6",
-        "--add-data", f"{ROOT / 'src' / 'gfl2tool' / 'reference_data'}{os.pathsep}gfl2tool/reference_data",
-        "--add-data", f"{ROOT / 'src' / 'gfl2tool' / 'resources'}{os.pathsep}gfl2tool/resources",
+        "--collect-submodules", "ortools",
+        "--collect-binaries", "ortools",
+        *asset_args,
         str(ROOT / "tools" / "frozen_main.py"),
     )
     built_main = main_dist / "GF2Tools"

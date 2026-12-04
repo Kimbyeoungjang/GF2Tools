@@ -61,7 +61,7 @@ def test_qt_rosters_use_pixel_scrolling_and_favorite_first_sorting():
 def test_result_dialogs_keep_native_resize_and_maximize():
     widgets = _text("src/gfl2tool/qtui/widgets.py")
     assert "RESULT_DIALOG_SIZE = (980, 720)" in widgets
-    assert "self.resize(*RESULT_DIALOG_SIZE)" in widgets
+    assert "fit_window_to_screen(self, RESULT_DIALOG_SIZE, RESULT_DIALOG_MIN_SIZE)" in widgets
     assert "WindowMaximizeButtonHint" in widgets
     assert "QScrollArea" in widgets
 
@@ -155,8 +155,9 @@ def test_heavy_allocator_actions_run_in_qt_workers():
     remolding_recommendation = _text("src/gfl2tool/qtui/pages/remolding_optimizer.py")
     formation = _text("src/gfl2tool/qtui/dialogs/formation_optimize.py")
     subset = _text("src/gfl2tool/qtui/dialogs/remolding_subset.py")
-    for source in (remolding_recommendation, formation, subset):
-        assert "run_cancellable_worker(" in source
+    for source in (remolding_recommendation, formation):
+        assert "run_cancellable_progress_worker(" in source
+    assert "run_cancellable_progress_worker(" in subset
     jobs = _text("src/gfl2tool/qtui/jobs/remolding_optimizer.py") + _text("src/gfl2tool/qtui/jobs/formation.py")
     assert "EquipmentOptimizer" in jobs
     assert "with Repository(db_path) as repo" in jobs
@@ -204,9 +205,11 @@ def test_subset_picker_does_not_preload_photo_objects():
 
 def test_portrait_decode_and_pixmap_creation_are_split_safely():
     source = _text("src/gfl2tool/qtui/images.py")
-    work = source.split("        def work():", 1)[1].split("        run_worker(", 1)[0]
+    work = source.split("    def _decode(", 1)[1].split("    def _prune_thumbnails(", 1)[0]
+    request = source.split("    def request(", 1)[1].split("    def _store_image(", 1)[0]
     assert "QImageReader" in work
     assert "QPixmap.fromImage" not in work
+    assert "self._decode(" in request and "run_worker(self.pool, decode" in request
     assert "QPixmap.fromImage" in source
 
 
@@ -216,10 +219,10 @@ def test_element_group_colors_match_current_visual_contract():
     assert '"omni": "#8F3655"' in theme
 
 
-def test_tables_disable_native_grid_lines_and_result_scroll_uses_app_background():
+def test_tables_enable_native_grid_lines_and_result_scroll_uses_app_background():
     widgets = _text("src/gfl2tool/qtui/widgets.py")
     theme = _text("src/gfl2tool/qtui/theme.py")
-    assert "view.setShowGrid(False)" in widgets
+    assert "view.setShowGrid(True)" in widgets
     assert "view.verticalHeader().setVisible(False)" in widgets
     assert 'self.scroll.setObjectName("ResultScroll")' in widgets
     assert "QScrollArea#ResultScroll" in theme
@@ -236,9 +239,9 @@ def test_formation_optimizer_uses_direct_dialog_table_not_nested_result_scroll()
 
 def test_remolding_recommendation_page_exposes_current_target_profile_exchange_actions():
     source = _text("src/gfl2tool/qtui/pages/remolding_optimizer.py")
-    assert 'share_title = QLabel("추천값 공유")' in source
-    assert 'QPushButton("불러오기")' in source
-    assert 'QPushButton("내보내기")' in source
+    assert 'exchange = menu.addMenu("추천값 공유")' in source
+    assert 'self.import_targets_btn = exchange.addAction("불러오기")' in source
+    assert 'self.export_targets_btn = exchange.addAction("내보내기")' in source
     assert "import_recommendation_profiles" in source and "export_recommendation_profiles" in source
 
 
@@ -250,7 +253,7 @@ def test_formation_ui_uses_six_vertical_member_rows_and_named_target_editor():
     assert "MAX_MEMBERS = 6" in service
     assert 'scroll.setObjectName("FormationMemberScroll")' in page
     assert "cards.addWidget(card)" in page
-    assert "장착할 리몰딩 6개" in card
+    assert 'pattern_title = QLabel("리몰딩")' in card
     assert "class RemoldingPieceSummaryWidget" in card and "class RemoldingPieceCard" in card
     assert 'QPushButton("자세히 보기")' in card
     assert 'QPushButton("목표 스탯 편집")' in page
@@ -277,8 +280,10 @@ def test_formation_auto_layout_exposes_summary_metrics_and_preview():
 def test_dashboard_prompts_for_bundle_or_backup_sync_when_inventory_is_empty():
     dashboard = _text("src/gfl2tool/qtui/pages/dashboard.py")
     assert "last_full_sync_at" not in dashboard
-    assert "보조 툴 사용자 ZIP" in dashboard
-    assert "기존 GF2Tools 백업" in dashboard
+    assert "보유 데이터 삽입" in dashboard
+    assert "사용자 데이터 업데이트 필요" in dashboard
+    assert "7일간 다시 보지 않기" in dashboard
+    assert "사용자 데이터 준비 완료" not in dashboard
 
 
 
@@ -307,7 +312,8 @@ def test_formation_cards_show_each_concrete_remolding_piece_in_family_color():
     assert "class RemoldingPieceSummaryWidget" in card
     assert 'self.title.setText(f"{label} {index}")' in card
     assert "FACTOR_COLORS.get" in card and "FACTOR_PANEL_COLORS.get" in card
-    assert "자동 배치 후\\n장착 옵션 표시" in card
+    assert 'text = "미장착"' in card
+    assert "자동 배치 후\\n장착 옵션 표시" not in card
     assert "row.get('level')" in card and "row.get('name')" in card
     assert '"sentinel": "#E45757"' in theme
     assert '"vanguard": "#B58AF2"' in theme
@@ -318,7 +324,7 @@ def test_formation_cards_show_each_concrete_remolding_piece_in_family_color():
 def test_all_formation_detail_surfaces_reuse_concrete_piece_summary():
     page = _text("src/gfl2tool/qtui/pages/formation.py")
     optimize = _text("src/gfl2tool/qtui/dialogs/formation_optimize.py")
-    assert "RemoldingPieceSummaryWidget(columns=1)" in page
+    assert "RemoldingPieceSummaryWidget(columns=2)" in page
     assert "RemoldingPieceSummaryWidget(columns=3)" in optimize
     assert 'QLabel("장착할 리몰딩 6개")' in optimize
     assert '"piece_summary": service.equipped_piece_display' in optimize
@@ -399,7 +405,8 @@ def test_tactic_color_editor_uses_large_preview_swatches_and_clear_window_wordin
     assert '"5개 색상 기본값으로"' not in dialog
     assert '"테마 사용"' not in dialog
     assert '"색상 설정 새 창에서 열기"' in overlay
-    assert '"⚙ 표시 설정 새 창에서 열기"' in tactics
+    assert 'QPushButton("표시 설정")' in tactics
+    assert 'visual_settings.setToolTip(' in tactics
     assert 'f"QLabel {{' not in dialog
 
 
@@ -409,7 +416,8 @@ def test_tactic_image_review_is_large_and_supports_direct_drag_repositioning():
     assert "self._resize_for_screen()" in source
     assert "self.setMinimumSize(1100, 760)" in source
     assert "self.source_preview.setMinimumSize(460, 420)" in source
-    assert "TacticGridWidget(self.result.tactic, editable=True, move_only=True)" in source
+    assert "TacticGridWidget(self.result.tactic, editable=True, move_only=True," in source
+    assert "resize_boss_handle=True" in source
     assert "self.detected_preview.modified.connect(self._detected_grid_modified)" in source
     assert "move_only: bool = False" in grid
     assert 'self.tool = "move" if self.move_only' in grid

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
+import json
 
 from PySide6.QtCore import QThreadPool, Qt
 from PySide6.QtGui import QCloseEvent
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QProgressBar,
     QTableView,
     QVBoxLayout,
 )
@@ -20,7 +22,10 @@ from PySide6.QtWidgets import (
 from ... import reference
 from ...repository import Repository
 from ...services.dolls import DollCharacterResolver
+from ...services.inventory_presentation import formation_doll_name
+from ..app_settings import AppSettings
 from ...services.formations import FormationService
+from ...services.integrated_formation_revision import formation_file_token
 from ...services.formation_support_optimizer import FormationSupportOptimizer
 from ...services.optimizer import EquipmentOptimizer
 from ...services.remolding_allocation_priority import RemoldingAllocationPriorityStore
@@ -41,7 +46,40 @@ from ..widgets import (
     replace_table_model,
     show_error,
 )
-from ..workers import run_cancellable_worker
+from ..workers import run_cancellable_progress_worker
+
+
+def formation_priority_entries(repo: Repository, plan: dict) -> list[dict[str, Any]]:
+    resolver = DollCharacterResolver(repo)
+    entries: list[dict[str, Any]] = []
+    for member in sorted(plan.get("members", []), key=lambda row: int(row.get("position") or 0)):
+        key = resolver.character_key_for_doll(int(member.get("doll_id") or 0))
+        if key:
+            entries.append({
+                "character_key": key,
+                "name": str(member.get("doll_name") or key),
+                "subtitle": f"제대 슬롯 {int(member.get('position') or 0)}",
+            })
+    return entries
+
+
+def open_integrated_recommendation(repo, plan_id, priority_keys, parent, *, global_level_override=None) -> bool:
+    from .integrated_formation import IntegratedFormationDialog
+    from ...services.integrated_loadouts import uses_v35_capture
+    try:
+        modern = uses_v35_capture(repo)
+        if modern:
+            from .integrated_loadouts import IntegratedLoadoutDialog
+            dialog = IntegratedLoadoutDialog(repo, plan_id, list(priority_keys), parent,
+                                             character_level_override=global_level_override)
+        else:
+            dialog = IntegratedFormationDialog(repo, plan_id, list(priority_keys), parent,
+                                               character_level_override=global_level_override)
+        accepted = dialog.exec()
+        return bool(modern and accepted)
+    except Exception as exc:
+        show_error(parent, "통합 추천 실패", str(exc))
+        return False
 
 
 def _member_remolding_result(
@@ -122,8 +160,6 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("제대 자동 배치")
-        self.resize(980, 680)
-        self.setMinimumSize(820, 560)
 
         self.repo = repo
         self.repo_path = repo.path
@@ -131,6 +167,9 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.global_level_override = global_level_override
         self.result: dict | None = None
         self._result_request_token = None
+        self._result_files = None
+        self._active_files = None
+        self._cancel_requested = False
         self._result_visuals: dict[int, dict[str, Any]] = {}
         self._preview_dirty = False
         self._close_confirmed = False
@@ -140,7 +179,7 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.priority_store = RemoldingAllocationPriorityStore(repo.path.parent)
         self.character_priority_order = self._load_priority_order()
 
-        root = dialog_layout(self)
+        root = dialog_layout(self, preferred=(980, 680), minimum=(820, 560))
         root.addWidget(
             page_title(
                 "제대 자동 배치",
@@ -174,6 +213,11 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.summary.setObjectName("Muted")
         self.summary.setWordWrap(True)
         preview_layout.addWidget(self.summary)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setFormat("단계 진행 중 · 전체 진행률 미산정")
+        self.progress_bar.hide()
+        preview_layout.addWidget(self.progress_bar)
 
         preview_body = QHBoxLayout()
         preview_body.setSpacing(10)
@@ -215,6 +259,8 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.result_detail.setEnabled(False)
         self.priority_btn = QPushButton("배치 우선순위")
         self.priority_btn.setToolTip("이 제대에서 좋은 리몰딩을 먼저 배정받을 인형 순서를 정합니다.")
+        self.integrated_btn = QPushButton("키·파츠·리몰딩 통합 추천")
+        self.integrated_btn.setToolTip("키·파츠·리몰딩 추천을 비교합니다. 최신 계정에서는 확인 후 계획에 적용할 수 있습니다.")
         self.support_optimize_btn = QPushButton("서포터 인형 최적화")
         self.support_optimize_btn.setToolTip(
             "제대 속성을 분석해 서포터의 공격 강화 Lv.6과 중복 불가 협동 옵션을 제대 전용 목표로 자동 설정합니다."
@@ -230,8 +276,13 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.apply.setObjectName("AccentButton")
         self.apply.setEnabled(False)
         action_row.addWidget(self.calc)
+        self.cancel_button = QPushButton("취소")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self.cancel_active_job)
+        action_row.addWidget(self.cancel_button)
         action_row.addWidget(self.apply)
         root.addLayout(action_row)
+        self.integrated_btn.hide()  # 통합 추천은 제대 메인 화면에서만 실행
         self._show_initial_members()
 
         self.button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
@@ -244,23 +295,25 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.result_detail.clicked.connect(self._open_selected_result)
         self.priority_btn.clicked.connect(self._edit_priority_order)
         self.support_optimize_btn.clicked.connect(self._optimize_support_targets)
+        self.integrated_btn.clicked.connect(self._open_integrated_preview)
         self.calc.clicked.connect(self.calculate)
         self.apply.clicked.connect(self.apply_result)
 
+    def _open_integrated_preview(self) -> None:
+        if self._job_active:
+            return
+        if not self._confirm_discard_preview():
+            return
+        self._close_confirmed = False
+        if open_integrated_recommendation(
+            self.repo, self.plan_id, self.character_priority_order, self,
+            global_level_override=self.global_level_override,
+        ):
+            self._preview_dirty = False
+            self.accept()
+
     def _priority_entries(self) -> list[dict[str, Any]]:
-        plan = self._plan()
-        resolver = DollCharacterResolver(self.repo)
-        entries: list[dict[str, Any]] = []
-        for member in sorted(plan.get("members", []), key=lambda row: int(row.get("position") or 0)):
-            key = resolver.character_key_for_doll(int(member.get("doll_id") or 0))
-            if not key:
-                continue
-            entries.append({
-                "character_key": key,
-                "name": str(member.get("doll_name") or key),
-                "subtitle": f"제대 슬롯 {int(member.get('position') or 0)}",
-            })
-        return entries
+        return formation_priority_entries(self.repo, self._plan())
 
     def _load_priority_order(self) -> list[str]:
         entries = self._priority_entries()
@@ -274,6 +327,8 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
             return None
 
     def _edit_priority_order(self) -> None:
+        if self._job_active:
+            return
         entries = self._priority_entries()
         if len(entries) < 2:
             QMessageBox.information(self, "배치 우선순위", "우선순위를 정하려면 제대에 인형이 2명 이상 있어야 합니다.")
@@ -289,21 +344,18 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        self.character_priority_order = dialog.ordered_keys()
+        order = dialog.ordered_keys()
         try:
-            self.priority_store.set_formation_order(self.plan_id, self.character_priority_order)
+            self.priority_store.set_formation_order(self.plan_id, order)
         except Exception as exc:
             show_error(self, "배치 우선순위 저장 실패", exc)
             return
-        self.result = None
-        self._result_request_token = None
-        self._preview_dirty = False
-        self.apply.setEnabled(False)
-        self.result_detail.setEnabled(False)
-        self.summary.setText("배치 우선순위를 변경했습니다. 추천 배치를 다시 계산하세요.")
-        self._show_initial_members()
+        self.character_priority_order = order
+        self._clear_preview("배치 우선순위를 변경했습니다. 다시 계산하세요.")
 
     def _optimize_support_targets(self) -> None:
+        if self._job_active:
+            return
         optimizer = FormationSupportOptimizer(self.repo)
         try:
             proposal = optimizer.build_plan(
@@ -355,17 +407,7 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         except Exception as exc:
             show_error(self, "서포터 인형 최적화 저장 실패", exc)
             return
-        self.result = None
-        self._result_request_token = None
-        self._result_visuals.clear()
-        self._preview_dirty = False
-        self.inline_pattern.set_summary(None)
-        self.apply.setEnabled(False)
-        self.result_detail.setEnabled(False)
-        self.summary.setText(
-            f"서포터 {len(supports)}명의 제대 전용 목표를 갱신했습니다. 새 목표로 추천 배치를 다시 계산하세요."
-        )
-        self._show_initial_members()
+        self._clear_preview(f"서포터 {len(supports)}명의 목표를 갱신했습니다. 다시 계산하세요.")
         parent = self.parent()
         if parent is not None and hasattr(parent, "request_refresh"):
             parent.request_refresh()
@@ -380,7 +422,7 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
 
     def _member_names(self) -> dict[int, str]:
         return {
-            int(member["position"]): str(member.get("doll_name") or member.get("doll_id"))
+            int(member["position"]): formation_doll_name(member.get("doll_name"), member.get("doll_id"), AppSettings().developer_mode())
             for member in self._plan().get("members", [])
         }
 
@@ -398,7 +440,7 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
             rows.append(
                 {
                     "position": int(member.get("position") or 0),
-                    "name": str(member.get("doll_name") or member.get("doll_id") or ""),
+                    "name": formation_doll_name(member.get("doll_name"), member.get("doll_id"), AppSettings().developer_mode()),
                     "priority": self._priority_rank(key) if key else None,
                     "priority_text": (f"{self._priority_rank(key)}순위" if key and self._priority_rank(key) else "—"),
                     "level": f"Lv.{level}",
@@ -413,6 +455,7 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         self.members_metric.value.setText(f"{len(rows)} / 6")
         self.remoldings_metric.value.setText(f"{assigned}개")
         self.score_metric.value.setText("—")
+        self.calc.setEnabled(bool(rows) and not self._job_active)
         if not rows:
             self.summary.setText("제대에 인형이 없습니다. 먼저 제대 슬롯을 구성하세요.")
             self.calc.setEnabled(False)
@@ -457,7 +500,14 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
                     for row in list(piece.get("stats") or [])
                     if int(row.get("level") or 0) > 0
                 ]
-                tail = " ".join(stats) if stats else "옵션 없음"
+                if piece.get("unknown"):
+                    tail = "장착 정보 없음"
+                elif piece.get("missing"):
+                    tail = "미장착"
+                else:
+                    tail = " ".join(stats) if stats else "옵션 정보 없음"
+                    if piece.get("extra"):
+                        tail = ("중복 장비" if piece.get("duplicate") else "요구 슬롯 외") + " · " + tail
                 parts.append(f"{label}{index} · {tail}")
         return " | ".join(parts) if parts else "장착 정보 없음"
 
@@ -493,12 +543,12 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         return confirmed
 
     def reject(self) -> None:
-        if not self._confirm_discard_preview():
+        if not self._job_active and not self._confirm_discard_preview():
             return
         super().reject()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        if not self._confirm_discard_preview():
+        if not self._job_active and not self._confirm_discard_preview():
             event.ignore()
             return
         super().closeEvent(event)
@@ -515,6 +565,8 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
             return None
 
     def _open_member_editor(self, index) -> None:
+        if self._job_active:
+            return
         position = self._selected_position(index)
         if position is None:
             return
@@ -524,14 +576,7 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
             opener(position)
             # Target edits can change scoring while this dialog is open. Any
             # prior calculation is therefore stale and must be recomputed.
-            self.result = None
-            self._result_request_token = None
-            self._result_visuals.clear()
-            self._preview_dirty = False
-            self.inline_pattern.set_summary(None)
-            self.apply.setEnabled(False)
-            self.result_detail.setEnabled(False)
-            self.summary.setText("인형 상세/목표를 확인했습니다. 변경했다면 추천 배치를 다시 계산하세요.")
+            self._clear_preview("인형 상세/목표를 확인했습니다. 다시 계산하세요.")
             return
         QMessageBox.information(self, "인형 자세히 보기", "제대 계획 화면에서 열었을 때 상세 편집을 사용할 수 있습니다.")
 
@@ -541,65 +586,125 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
     def _open_selected_result(self) -> None:
         self._open_member_result(self.table.currentIndex())
 
-    def calculate(self) -> None:
-        categories = self._selected_categories()
-        self._job_active = True
-        self.calc.set_busy(True, "계산 중…")
-        self.close_button.setEnabled(False)
-        self.priority_btn.setEnabled(False)
-        self.support_optimize_btn.setEnabled(False)
-        self.apply.setEnabled(False)
+    def _clear_preview(self, message: str) -> None:
+        self.result = None
         self._result_request_token = None
-        self.summary.setText("보유 리몰딩을 기준으로 제대 전체 배치를 계산하고 있습니다…")
+        self._result_files = None
+        self._result_visuals.clear()
+        self._preview_dirty = False
+        self._close_confirmed = False
+        self.apply.setEnabled(False)
+        self.result_detail.setEnabled(False)
+        self.inline_pattern_name.setText("추천 배치 없음")
+        self.inline_pattern.set_summary(None)
+        self._show_initial_members()
+        self.summary.setText(message)
 
+    def cancel_active_job(self) -> bool:
+        accepted = super().cancel_active_job()
+        if accepted:
+            self._cancel_requested = True
+            self.cancel_button.setEnabled(False)
+            self.summary.setText("계산 취소 중…")
+        return accepted
+
+    def calculate(self) -> None:
+        if self._job_active:
+            return
+        try:
+            if not self._plan().get("members"):
+                self._clear_preview("제대에 인형이 없습니다.")
+                return
+            request_token = self.repo.state_token()
+            self._active_files = formation_file_token(self.repo_path)
+            self._clear_preview("보유 리몰딩을 기준으로 계산 중…")
+        except Exception as exc:
+            show_error(self, "계산 준비 실패", exc)
+            return
+        categories = self._selected_categories()
         database = str(self.repo_path)
         plan_id = self.plan_id
-        request_token = self.repo.state_token()
-        self._job_handle = run_cancellable_worker(
-            self.pool,
-            lambda should_cancel: optimize_formation(
-                database,
-                plan_id,
-                categories,
-                request_token,
-                should_cancel,
-                character_level_override=self.global_level_override,
-                character_priority_order=list(self.character_priority_order),
-            ),
-            on_result=self._optimization_ready,
-            on_error=self._optimization_failed,
-            on_finished=self._finish_job,
-        )
+        level = self.global_level_override
+        priority = list(self.character_priority_order)
+        self._cancel_requested = False
+        self._job_active = True
+        self.calc.set_busy(True, "계산 중…")
+        for control in (self.close_button, self.priority_btn, self.support_optimize_btn,
+                        self.member_detail, self.integrated_btn, self.table):
+            control.setEnabled(False)
+        self.cancel_button.setEnabled(True)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setFormat("단계 진행 중 · 전체 진행률 미산정")
+        self.progress_bar.show()
+        try:
+            self._job_handle = run_cancellable_progress_worker(
+                self.pool,
+                lambda progress, should_cancel: optimize_formation(
+                    database, plan_id, categories, request_token, should_cancel,
+                    character_level_override=level, character_priority_order=priority,
+                    on_progress=lambda event: progress(json.dumps(event, ensure_ascii=False)),
+                ),
+                on_progress=self._show_progress,
+                on_result=self._optimization_ready,
+                on_error=self._optimization_failed,
+                on_finished=self._finish_job,
+            )
+        except Exception as exc:
+            self._finish_job()
+            self._optimization_failed(str(exc))
+
+    def _show_progress(self, raw):
+        if not self._job_active or self._cancel_requested:
+            return
+        event = json.loads(raw)
+        detail = str(event.get('detail', '리몰딩 계산 중'))
+        done, total = event.get('work_done'), event.get('work_total')
+        if type(done) is int and type(total) is int and 0 <= done <= total and total > 0:
+            self.summary.setText(f"{detail} · {done:,}/{total:,} {event.get('work_unit', '')}")
+            self.progress_bar.setRange(0, 1000)
+            self.progress_bar.setValue(done * 1000 // total)
+            self.progress_bar.setFormat("현재 단계 %p%")
+        else:
+            self.summary.setText(detail)
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setFormat("단계 진행 중 · 전체 진행률 미산정")
 
     def _optimization_failed(self, error: str) -> None:
+        if self._cancel_requested:
+            self.summary.setText("계산 취소")
+            return
         self.summary.setText("자동 배치 계산에 실패했습니다.")
         show_error(self, "계산 실패", error)
 
     def _finish_job(self) -> None:
+        if self._cancel_requested and self.result is not None:
+            self._clear_preview("계산 취소")
         self._job_handle = None
         self._job_active = False
         self.calc.set_busy(False)
-        self.close_button.setEnabled(True)
-        self.priority_btn.setEnabled(True)
-        self.support_optimize_btn.setEnabled(True)
+        self.progress_bar.hide()
+        for control in (self.close_button, self.priority_btn, self.support_optimize_btn,
+                        self.member_detail, self.integrated_btn, self.table):
+            control.setEnabled(True)
+        self.cancel_button.setEnabled(False)
 
     def _optimization_ready(self, payload) -> None:
-        request_token, worker_start, worker_end, result = payload
-        if not result_is_current(
-            request_token,
-            worker_start,
-            worker_end,
-            self.repo.state_token(),
-        ):
-            self.summary.setText("계산 중 데이터가 변경되어 결과를 폐기했습니다.")
-            QMessageBox.information(
-                self,
-                "자동 배치",
-                "계산 중 보유 데이터가 변경되어 결과를 폐기했습니다. 다시 계산하세요.",
-            )
+        if self._cancel_requested:
+            self.summary.setText("계산 취소")
             return
-        self._result_request_token = tuple(request_token)
-        self._show(result)
+        try:
+            request_token, worker_start, worker_end, files_start, files_end, result = payload
+            if (not result_is_current(request_token, worker_start, worker_end, self.repo.state_token())
+                    or self._active_files != files_start or files_start != files_end
+                    or files_end != formation_file_token(self.repo_path)):
+                self.summary.setText("계산 기준이 변경되어 결과를 폐기했습니다. 다시 계산하세요.")
+                return
+            self._result_request_token = tuple(request_token)
+            self._result_files = files_end
+            self._show(result)
+        except Exception as exc:
+            self._clear_preview("결과를 표시하지 못했습니다.")
+            self._optimization_failed(str(exc))
 
     def _show(self, result: dict) -> None:
         self.result = result
@@ -670,7 +775,7 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         return members.get(position) or members.get(str(position))
 
     def _open_member_result(self, index) -> None:
-        if not self.result or not index.isValid():
+        if self._job_active or not self.result or not index.isValid():
             return
         payload = index.model().index(index.row(), 0).data(TABLE_ROW_ROLE) or {}
         position = payload.get("position")
@@ -709,11 +814,8 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
             return
 
         factors = reference.remolding_rules().get("factor_names", {})
-        name = str(
-            (visual.get("character") or {}).get("nameKR")
-            or member.get("doll_name")
-            or member.get("doll_id")
-        )
+        name = formation_doll_name((visual.get("character") or {}).get("nameKR") or member.get("doll_name"),
+                                   member.get("doll_id"), AppSettings().developer_mode())
         dialog = ResultDialog(f"{name} · 자동 배치", self)
         dialog.add_title(name, f"제대 슬롯 {int(position)} · 자동 배치 상세")
         pattern_title = QLabel("장착할 리몰딩 6개")
@@ -732,18 +834,15 @@ class FormationOptimizeDialog(CancellableJobDialogMixin, QDialog):
         dialog.exec()
 
     def apply_result(self) -> None:
-        if not self.result:
+        if self._job_active or not self.result:
             return
-        if (
-            self._result_request_token is None
-            or tuple(self._result_request_token) != self.repo.state_token()
-        ):
-            self.apply.setEnabled(False)
-            QMessageBox.information(
-                self,
-                "자동 배치",
-                "결과를 계산한 뒤 제대/보유 데이터가 변경되었습니다. 다시 계산하세요.",
-            )
+        try:
+            current = (self._result_request_token == self.repo.state_token()
+                       and self._result_files == formation_file_token(self.repo_path))
+        except Exception:
+            current = False
+        if not current:
+            self._clear_preview("계산 기준이 변경됐습니다. 다시 계산하세요.")
             return
         try:
             EquipmentOptimizer(self.repo).apply_formation_result(

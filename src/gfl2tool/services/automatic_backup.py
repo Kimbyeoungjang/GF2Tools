@@ -25,9 +25,16 @@ def read_auto_backup_state(data_dir: str | Path) -> dict[str, Any]:
     path = state_path(data_dir)
     try:
         payload = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeError, json.JSONDecodeError):
         payload = {}
-    if not isinstance(payload, dict) or int(payload.get("schema") or 0) != STATE_SCHEMA:
+    if isinstance(payload, dict):
+        try:
+            schema = int(payload.get("schema") or 0)
+        except (TypeError, ValueError, OverflowError):
+            schema = 0
+        if schema != STATE_SCHEMA:
+            payload = {}
+    else:
         payload = {}
     return {
         "schema": STATE_SCHEMA,
@@ -38,16 +45,23 @@ def read_auto_backup_state(data_dir: str | Path) -> dict[str, Any]:
 
 
 def last_backup_time(data_dir: str | Path) -> datetime | None:
-    text = read_auto_backup_state(data_dir).get("last_success_at") or ""
+    state = read_auto_backup_state(data_dir)
+    text = state.get("last_success_at") or ""
+    path = str(state.get("last_path") or "")
+    try:
+        if not path or not Path(path).is_file():
+            return None
+    except (OSError, ValueError):
+        return None
     if not text:
         return None
     try:
         value = datetime.fromisoformat(str(text))
-    except ValueError:
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
 
 
 def auto_backup_due(data_dir: str | Path, interval_days: int, *, now: datetime | None = None) -> bool:
@@ -57,7 +71,9 @@ def auto_backup_due(data_dir: str | Path, interval_days: int, *, now: datetime |
     now = now or _utc_now()
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    return (now.astimezone(timezone.utc) - last).total_seconds() >= max(1, int(interval_days)) * 86400
+    elapsed = (now.astimezone(timezone.utc) - last).total_seconds()
+    # A future timestamp (e.g. clock correction) must not suppress backups indefinitely.
+    return elapsed < 0 or elapsed >= max(1, int(interval_days)) * 86400
 
 
 def automatic_backup_directory(db_path: str | Path) -> Path:
@@ -92,7 +108,7 @@ def create_automatic_backup(
     state = {
         "schema": STATE_SCHEMA,
         "last_success_at": str(result.get("created_at") or _utc_now().isoformat()),
-        "last_path": str(result.get("path") or destination),
+        "last_path": str(Path(str(result.get("path") or destination)).resolve()),
         "last_reason": str(reason or "scheduled"),
     }
     atomic_write_json(state_path(db_path.parent), state, ensure_ascii=False, indent=2)

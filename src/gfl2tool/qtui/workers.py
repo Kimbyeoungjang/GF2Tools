@@ -60,14 +60,30 @@ def start_worker(pool: QThreadPool, worker: Worker | ProgressWorker):
     """Start *worker* while retaining its Python wrapper until completion."""
     key = id(worker)
     _ACTIVE_WORKERS[key] = worker
-    worker.signals.finished.connect(lambda k=key: _ACTIVE_WORKERS.pop(k, None))
-    pool.start(worker)
+    try:
+        worker.signals.finished.connect(lambda k=key: _ACTIVE_WORKERS.pop(k, None))
+        pool.start(worker)
+    except BaseException:
+        # A rejected start will never emit finished. Do not retain the wrapper.
+        _ACTIVE_WORKERS.pop(key, None)
+        raise
     return worker
 
 
 def active_worker_count() -> int:
     """Small diagnostic hook used by tests/support tooling."""
     return len(_ACTIVE_WORKERS)
+
+def _wire_and_start(pool, worker, *, on_progress=None, on_result=None,
+                    on_error=None, on_finished=None):
+    for signal, callback in ((worker.signals.progress, on_progress),
+                             (worker.signals.result, on_result),
+                             (worker.signals.error, on_error),
+                             (worker.signals.finished, on_finished)):
+        if callback is not None:
+            signal.connect(callback)
+    return start_worker(pool, worker)
+
 
 def run_worker(
     pool: QThreadPool,
@@ -83,14 +99,8 @@ def run_worker(
     Keeping the wiring here makes lifetime retention and future cancellation/error
     policy changes apply consistently without touching every page/dialog.
     """
-    worker = Worker(fn)
-    if on_result is not None:
-        worker.signals.result.connect(on_result)
-    if on_error is not None:
-        worker.signals.error.connect(on_error)
-    if on_finished is not None:
-        worker.signals.finished.connect(on_finished)
-    return start_worker(pool, worker)
+    return _wire_and_start(pool, Worker(fn), on_result=on_result,
+                           on_error=on_error, on_finished=on_finished)
 
 
 def run_progress_worker(
@@ -103,16 +113,8 @@ def run_progress_worker(
     on_finished: Callable[[], None] | None = None,
 ) -> ProgressWorker:
     """Run a non-cancellable job that reports short human-readable progress text."""
-    worker = ProgressWorker(fn)
-    if on_progress is not None:
-        worker.signals.progress.connect(on_progress)
-    if on_result is not None:
-        worker.signals.result.connect(on_result)
-    if on_error is not None:
-        worker.signals.error.connect(on_error)
-    if on_finished is not None:
-        worker.signals.finished.connect(on_finished)
-    return start_worker(pool, worker)
+    return _wire_and_start(pool, ProgressWorker(fn), on_progress=on_progress,
+                           on_result=on_result, on_error=on_error, on_finished=on_finished)
 
 
 
@@ -151,14 +153,8 @@ def run_cancellable_worker(
     on_finished: Callable[[], None] | None = None,
 ) -> CancellableWorkerHandle:
     token = CancellationToken()
-    worker = Worker(lambda: fn(token.is_cancelled))
-    if on_result is not None:
-        worker.signals.result.connect(on_result)
-    if on_error is not None:
-        worker.signals.error.connect(on_error)
-    if on_finished is not None:
-        worker.signals.finished.connect(on_finished)
-    start_worker(pool, worker)
+    run_worker(pool, lambda: fn(token.is_cancelled), on_result=on_result,
+               on_error=on_error, on_finished=on_finished)
     return CancellableWorkerHandle(token)
 
 
@@ -172,14 +168,7 @@ def run_cancellable_progress_worker(
     on_finished: Callable[[], None] | None = None,
 ) -> CancellableWorkerHandle:
     token = CancellationToken()
-    worker = ProgressWorker(lambda progress: fn(progress, token.is_cancelled))
-    if on_progress is not None:
-        worker.signals.progress.connect(on_progress)
-    if on_result is not None:
-        worker.signals.result.connect(on_result)
-    if on_error is not None:
-        worker.signals.error.connect(on_error)
-    if on_finished is not None:
-        worker.signals.finished.connect(on_finished)
-    start_worker(pool, worker)
+    run_progress_worker(pool, lambda progress: fn(progress, token.is_cancelled),
+                        on_progress=on_progress, on_result=on_result,
+                        on_error=on_error, on_finished=on_finished)
     return CancellableWorkerHandle(token)

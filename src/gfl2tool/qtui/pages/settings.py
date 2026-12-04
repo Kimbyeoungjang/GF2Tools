@@ -9,10 +9,12 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QKeySequenceEdit,
     QLineEdit,
+    QLabel,
     QMessageBox,
     QPushButton,
 )
 
+from ... import __version__
 from ...repository import Repository
 from ...services.app_update import ApplicationUpdater
 from ...settings import OverlayHotkeys, validate_overlay_hotkeys
@@ -39,10 +41,7 @@ class SettingsPage(DeferredRefreshPage):
         root.addLayout(self._build_actions())
 
     def _build_general_panel(self):
-        panel, layout = section_panel(
-            "전역 설정",
-            "프로그램 전체에 적용되는 항목만 관리합니다. 성능 관련 작업 수는 PC 환경에 맞춰 자동으로 조절됩니다.",
-        )
+        panel, layout = section_panel("일반")
         form = QFormLayout()
         form.setHorizontalSpacing(18)
         form.setVerticalSpacing(10)
@@ -51,36 +50,46 @@ class SettingsPage(DeferredRefreshPage):
         for key, label in theme.theme_choices():
             self.theme_combo.addItem(label, key)
         form.addRow("테마", self.theme_combo)
+        self.developer_mode = QCheckBox("ID · UID · 출처 · 진단 및 연구용 기능 표시")
+        form.addRow("개발자 모드", self.developer_mode)
+        self.dummy_research_button = QPushButton("허수아비 실측 검증 (연구용)")
+        self.dummy_research_button.setVisible(self.settings.developer_mode())
+        self.dummy_research_button.clicked.connect(self._open_dummy_research)
+        form.addRow("", self.dummy_research_button)
 
         layout.addLayout(form)
         return panel
 
+    def _open_dummy_research(self):
+        if not self.settings.developer_mode():
+            return
+        from ..dialogs.acid_dummy_workbench import AcidDummyWorkbenchDialog
+        AcidDummyWorkbenchDialog(self).exec()
+
     def _build_program_update_panel(self):
-        panel, layout = section_panel(
-            "프로그램 업데이트",
-            "새 GFL2 Tools 버전을 확인하고 업데이트합니다.",
-        )
+        panel, layout = section_panel("프로그램 업데이트")
         form = QFormLayout()
         form.setHorizontalSpacing(18)
         form.setVerticalSpacing(10)
 
+        form.addRow("현재 버전", QLabel(f"v{__version__}"))
         self.program_update_url = QLineEdit()
         self.program_update_url.setPlaceholderText(AppSettings.DEFAULT_PROGRAM_UPDATE_RELEASE_URL)
         self.program_update_url.setClearButtonEnabled(True)
         form.addRow("업데이트 주소", self.program_update_url)
 
-        self.program_update_auto = QCheckBox("프로그램 시작 시 업데이트 확인")
-        form.addRow("자동 확인", self.program_update_auto)
+        self.program_update_auto = QCheckBox("시작 시 업데이트 확인")
+        form.addRow("", self.program_update_auto)
         layout.addLayout(form)
 
         row = QHBoxLayout()
         row.addStretch(1)
-        check = QPushButton("지금 업데이트 확인")
+        check = QPushButton("업데이트 확인")
+        check.setToolTip("현재 입력한 업데이트 주소와 자동 확인 설정을 저장하고 확인합니다.")
         check.clicked.connect(self._request_update_check)
         row.addWidget(check)
         layout.addLayout(row)
         return panel
-
 
     def _validated_update_url(self) -> str | None:
         try:
@@ -123,7 +132,7 @@ class SettingsPage(DeferredRefreshPage):
     def _build_actions(self):
         row = QHBoxLayout()
         row.addStretch(1)
-        reset = QPushButton("전역 기본값 복원")
+        reset = QPushButton("기본값 복원")
         save = QPushButton("설정 저장")
         save.setObjectName("AccentButton")
         reset.clicked.connect(self._reset_defaults)
@@ -133,6 +142,8 @@ class SettingsPage(DeferredRefreshPage):
         return row
 
     def refresh(self) -> None:
+        self.developer_mode.setChecked(self.settings.developer_mode())
+        self.dummy_research_button.setVisible(self.settings.developer_mode())
         selected = theme.active_theme()
         index = self.theme_combo.findData(selected)
         self.theme_combo.setCurrentIndex(max(0, index))
@@ -166,22 +177,27 @@ class SettingsPage(DeferredRefreshPage):
         release_url = self._validated_update_url()
         if release_url is None:
             return
+        self.settings.set_developer_mode(self.developer_mode.isChecked())
+        self.dummy_research_button.setVisible(self.settings.developer_mode())
         self.settings.set_theme(str(self.theme_combo.currentData() or AppSettings.DEFAULT_THEME))
         self.settings.set_program_update_release_url(release_url)
         self.settings.set_program_update_auto_check(self.program_update_auto.isChecked())
         self.settings.set_overlay_hotkeys(hotkeys)
         self.settings.sync()
         self.settingsChanged.emit()
-        QMessageBox.information(self, "설정", "전역 설정을 저장했습니다.")
+        QMessageBox.information(self, "설정", "설정을 저장했습니다.")
 
     def _reset_defaults(self) -> None:
         answer = QMessageBox.question(
             self,
-            "전역 기본값 복원",
+            "기본값 복원",
             "테마, 프로그램 업데이트 설정과 오버레이 단축키를 기본값으로 되돌릴까요?\n택틱/오버레이 표시 색상과 크기는 유지됩니다.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        self.settings.set_developer_mode(False)
         self.settings.set_theme(AppSettings.DEFAULT_THEME)
         self.settings.set_program_update_release_url(AppSettings.DEFAULT_PROGRAM_UPDATE_RELEASE_URL)
         self.settings.set_program_update_auto_check(True)

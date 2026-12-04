@@ -67,3 +67,20 @@ def test_tactic_equipment_catalog_loads_only_reference_override_and_never_game_d
     assert loaded["weapons"][0]["name"] == "오프라인 무기"
     assert loaded["needs_refresh"] is False
     assert "imported_matches" in loaded
+
+
+def test_invalid_sidecar_collection_and_schema_types_do_not_crash(tmp_path):
+    repo = _repo(tmp_path)
+    store = ImportedEquipmentStore(repo)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    bad_cases = [
+        {"schema": "1", "dolls": {"1": {}}},
+        {"schema": True, "dolls": {"1": {}}},
+        {"schema": 1, "dolls": ["not a mapping"], "weapons_by_uid": "bad"},
+        {"schema": 1, "dolls": None, "weapons_by_uid": 123},
+    ]
+    for bad in bad_cases:
+        store.path.write_text(json.dumps(bad), encoding='utf8')
+        result = store.load()
+        assert result['dolls'] == {}
+        assert result['weapons_by_uid'] == {}

@@ -44,10 +44,8 @@ class OptionOverrideDialog(QDialog):
         current = self.svc.get_override(self.character_key, self.option_key)
 
         self.setWindowTitle("캐릭터별 리몰딩 보정")
-        self.resize(560, 340)
-        self.setMinimumSize(500, 300)
 
-        root = dialog_layout(self)
+        root = dialog_layout(self, preferred=(560, 340), minimum=(500, 300))
         title = QLabel(f"{character.get('nameKR')} · {option.get('nameKR')}")
         title.setObjectName("PageTitle")
         title.setToolTip(
@@ -115,11 +113,9 @@ class ScoreConfigDialog(QDialog):
         self.svc = RemoldingRecommendationService(repo)
 
         self.setWindowTitle("리몰딩 평가 기준")
-        self.resize(1050, 760)
-        self.setMinimumSize(880, 620)
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
 
-        root = dialog_layout(self)
+        root = dialog_layout(self, preferred=(1050, 760), minimum=(880, 620))
         title = QLabel("리몰딩 평가 기준")
         title.setObjectName("PageTitle")
         title.setToolTip(

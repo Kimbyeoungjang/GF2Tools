@@ -6,6 +6,7 @@ from typing import Any
 from .. import reference
 from ..repository import Repository
 from .remolding_recommendation import RemoldingRecommendationService
+from .remolding_character_fallback import provisional_key_redirects
 
 
 def _norm(value: str | None) -> str:
@@ -162,6 +163,19 @@ class DollCharacterResolver:
                 text = str(alias or "").strip()
                 if text:
                     self._recommendation_by_ko.setdefault(text, key)
+        self._fallback_key_by_doll_id = {
+            int(char["dollId"]): str(key)
+            for key, char in chars if char.get("dollId") is not None
+        }
+        # Most historical rule profiles have no numeric `dollId`. Link the
+        # Table's stable Doll ID to resource-name-matched rules, so translated
+        # aliases cannot accidentally swap same-name playable forms.
+        self._fallback_key_by_doll_id.update({
+            int(key.split("_", 1)[1]): value
+            for key, value in provisional_key_redirects(
+                {key: char for key, char in chars}, reference.program_dolls()
+            ).items()
+        })
         self._character_key_by_doll_id: dict[int, str | None] = {}
         self._favorite_character_key_cache: frozenset[str] | None = None
         self._character_level_cache: dict[str, int] | None = None
@@ -185,8 +199,15 @@ class DollCharacterResolver:
         if did in self._character_key_by_doll_id:
             return self._character_key_by_doll_id[did]
 
-        # Fast/common path: bundled aliases and imported display names cover the
-        # known roster.  Only unresolved/new dolls touch runtime_master.json.
+        # Exact numeric identity takes precedence over names. Two playable
+        # forms may share localized aliases; a name-first lookup can silently
+        # connect one form to the other character's remolding rules.
+        exact = self._fallback_key_by_doll_id.get(did)
+        if exact is not None:
+            self._character_key_by_doll_id[did] = exact
+            return exact
+
+        # For older unnumbered rules, fall back to names/aliases.
         program_meta = reference.program_dolls().get(did, {})
         candidates = (
             reference.bundled_doll_display_names().get(did),
@@ -200,6 +221,8 @@ class DollCharacterResolver:
             hit = self._match_name(str(candidate or ""))
             if hit:
                 break
+        if not hit:
+            hit = self._fallback_key_by_doll_id.get(did)
         self._character_key_by_doll_id[did] = hit
         return hit
 

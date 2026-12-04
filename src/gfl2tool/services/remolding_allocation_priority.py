@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Iterable
 
 from ..atomic_io import atomic_write_json
+from ..user_json import read_user_json, versioned_maps
 
 SCHEMA_ID = "gfl2-remolding-allocation-priority"
 SCHEMA_VERSION = 1
@@ -51,12 +51,18 @@ class RemoldingAllocationPriorityStore:
             "formations": {},
         }
 
+    @staticmethod
+    def _valid(raw):
+        return (versioned_maps(raw, SCHEMA_ID, (SCHEMA_VERSION,), ('formations',)) and isinstance(raw.get('global_order'), list) and all(isinstance(v, list) for v in raw['formations'].values()))
+
     def load(self) -> dict:
         if not self.path.is_file():
             return self.empty_payload()
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
+            raw = read_user_json(self.path, self._valid)
+        except ValueError:
+            return self.empty_payload()
+        if raw is None:
             return self.empty_payload()
         if (
             not isinstance(raw, dict)
@@ -76,6 +82,7 @@ class RemoldingAllocationPriorityStore:
         }
 
     def save(self, payload: dict) -> Path:
+        read_user_json(self.path, self._valid)
         clean = self.empty_payload()
         clean["global_order"] = _clean_order(payload.get("global_order") or [])
         clean["formations"] = {

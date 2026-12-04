@@ -20,10 +20,8 @@ class ShareCodeImportDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(*SHARE_CODE_DIALOG_SIZE)
-        self.setMinimumSize(560, 320)
 
-        root = dialog_layout(self)
+        root = dialog_layout(self, preferred=SHARE_CODE_DIALOG_SIZE, minimum=(560, 320))
         self.text = QTextEdit()
         self.text.setAcceptRichText(False)
         self.text.setPlaceholderText(placeholder)

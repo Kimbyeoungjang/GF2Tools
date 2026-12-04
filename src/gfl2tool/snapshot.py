@@ -55,6 +55,7 @@ TABLES = [
     "remolding_option_overrides",
     "remolding_target_profiles",
     "remolding_character_profiles",
+    "account_captures",
 ]
 
 
@@ -97,9 +98,10 @@ def _validate_snapshot_payload(repo: Repository, payload: Any) -> dict[str, list
         raise ValueError(
             f"unsupported snapshot schema: {payload.get('schema_id')!r}; expected {SNAPSHOT_SCHEMA_ID!r}"
         )
-    if payload.get("snapshot_version") != SNAPSHOT_VERSION:
+    version = payload.get("snapshot_version")
+    if version not in {2, SNAPSHOT_VERSION}:
         raise ValueError(
-            f"unsupported snapshot version: {payload.get('snapshot_version')}; expected {SNAPSHOT_VERSION}"
+            f"unsupported snapshot version: {version}; expected 2 or {SNAPSHOT_VERSION}"
         )
     data = payload.get("data")
     if not isinstance(data, dict):
@@ -109,6 +111,9 @@ def _validate_snapshot_payload(repo: Repository, payload: Any) -> dict[str, list
     if unknown_tables:
         raise ValueError(f"snapshot contains unknown tables: {', '.join(unknown_tables)}")
     missing_tables = [table for table in TABLES if table not in data]
+    if version == 2 and missing_tables == ["account_captures"]:
+        data = {**data, "account_captures": []}
+        missing_tables = []
     if missing_tables:
         raise ValueError(f"snapshot is incomplete; missing tables: {', '.join(missing_tables)}")
 
@@ -221,6 +226,7 @@ def import_snapshot(repo: Repository, path: str | Path, *, replace: bool = True)
                 "dolls",
                 "remoldings",
                 "game_formations",
+                "account_captures",
             ]:
                 repo.con.execute(f'DELETE FROM "{table}"')
 

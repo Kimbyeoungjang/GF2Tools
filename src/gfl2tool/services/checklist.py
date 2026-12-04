@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from copy import deepcopy
 from datetime import date, timedelta
+from copy import deepcopy
 import uuid
 from pathlib import Path
 from typing import Any
 
 from ..atomic_io import atomic_write_json
+from ..user_json import read_user_json
+from .data_operation_guard import exclusive_data_operation
+
+_UNCHECKED = object()
 
 CHECKLIST_SCHEMA = 1
 CHECKLIST_FILENAME = "checklist.json"
@@ -72,7 +76,11 @@ class ChecklistStore:
     def _normalized(self, raw: object, *, today: date) -> tuple[dict[str, Any], bool]:
         changed = False
         defaults = default_items()
-        if not isinstance(raw, dict) or int(raw.get("schema") or 0) != CHECKLIST_SCHEMA:
+        try:
+            schema = int(raw.get("schema") or 0) if isinstance(raw, dict) else 0
+        except (TypeError, ValueError, OverflowError):
+            schema = 0
+        if schema != CHECKLIST_SCHEMA:
             raw = {}
             changed = True
 
@@ -114,53 +122,103 @@ class ChecklistStore:
                         item["checked"] = False
                 changed = True
 
-        return {
+        normalized = {
             "schema": CHECKLIST_SCHEMA,
             "periods": normalized_periods,
             "items": items,
-        }, changed
+        }
+        return normalized, changed or normalized != raw
 
-    def load(self, *, today: date | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _valid(raw):
+        return (type(raw.get('schema')) is int and raw['schema'] == CHECKLIST_SCHEMA
+                and isinstance(raw.get('items'), dict) and isinstance(raw.get('periods'), dict)
+                and all(isinstance(raw['items'].get(c), list) and isinstance(raw['periods'].get(c), str)
+                        and all(isinstance(row, dict) and isinstance(row.get('id'), str) and row['id']
+                                and isinstance(row.get('label'), str) and row['label'].strip()
+                                and type(row.get('checked')) is bool for row in raw['items'][c])
+                        and len({row['id'] for row in raw['items'][c]}) == len(raw['items'][c])
+                        for c in CATEGORIES))
+
+    def load(self, *, today: date | None = None, strict=False) -> dict[str, Any]:
         today = today or date.today()
         try:
-            import json
-            raw = json.loads(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
-        except (OSError, ValueError):
-            raw = {}
-        payload, changed = self._normalized(raw, today=today)
-        if changed or not self.path.is_file():
-            self.save(payload)
-        return deepcopy(payload)
+            raw = read_user_json(self.path, self._valid)
+        except ValueError:
+            if strict:
+                raise
+            return self._normalized({}, today=today)[0]
+        payload, changed = self._normalized(raw or {}, today=today)
+        if changed or raw is None:
+            from .data_backup import pending_restore_info
+            if not strict and pending_restore_info(self.data_dir) is not None:
+                return payload
+            self.save(payload, expected=raw)
+        return payload
 
-    def save(self, payload: dict[str, Any], *, durable: bool = True) -> None:
+    @exclusive_data_operation("self", attribute="data_dir")
+    def save(self, payload: dict[str, Any], *, durable: bool = True, expected=_UNCHECKED) -> None:
+        from .data_backup import pending_restore_info
+        if pending_restore_info(self.data_dir) is not None:
+            raise ValueError("전체 복원이 예약되어 있습니다. 복원 또는 예약 취소 후 저장하세요.")
+        current = read_user_json(self.path, self._valid)
+        if expected is not _UNCHECKED and current != expected:
+            raise ValueError("체크리스트가 변경되었습니다. 다시 불러온 후 편집하세요.")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         atomic_write_json(self.path, payload, ensure_ascii=False, indent=2, durable=durable)
 
     def set_checked(self, category: str, item_id: str, checked: bool, *, today: date | None = None) -> None:
         if category not in CATEGORIES:
             raise KeyError(category)
-        payload = self.load(today=today)
+        payload = self.load(today=today, strict=True)
+        expected = deepcopy(payload)
         for item in payload["items"][category]:
             if str(item.get("id")) == str(item_id):
                 item["checked"] = bool(checked)
-                self.save(payload)
+                self.save(payload, expected=expected)
                 return
         raise KeyError(item_id)
 
-    def replace_items(self, items: dict[str, list[dict[str, Any]]], *, today: date | None = None) -> None:
-        payload = self.load(today=today)
+    def merge_checks(
+        self, periods: dict[str, str], changes: dict[tuple[str, str], bool], *,
+        today: date | None = None, durable: bool = True,
+    ) -> dict[str, Any]:
+        """Save only touched IDs in the same calendar period, never stale rows."""
+        payload = self.load(today=today, strict=True)
+        expected = deepcopy(payload)
+        changed = False
+        for category in CATEGORIES:
+            if periods.get(category) != payload["periods"][category]:
+                continue
+            for item in payload["items"][category]:
+                key = (category, item["id"])
+                if key in changes and item["checked"] != bool(changes[key]):
+                    item["checked"] = bool(changes[key])
+                    changed = True
+        if changed:
+            self.save(payload, durable=durable, expected=expected)
+        return payload
+
+    def replace_items(
+        self, items: dict[str, list[dict[str, Any]]], *, today: date | None = None,
+        expected: dict[str, Any] | None = None,
+    ) -> None:
+        today = today or date.today()
+        payload = self.load(today=today, strict=True)
+        if expected is not None and payload != expected:
+            raise ValueError("체크리스트가 변경되었습니다. 다시 불러온 후 편집하세요.")
         normalized_source = {category: list(items.get(category) or []) for category in CATEGORIES}
         candidate = {**payload, "items": normalized_source}
-        normalized, _changed = self._normalized(candidate, today=today or date.today())
-        self.save(normalized)
+        normalized, _changed = self._normalized(candidate, today=today)
+        self.save(normalized, expected=payload)
 
-    def reset_defaults(self, *, today: date | None = None) -> None:
+    def reset_defaults(self, *, today: date | None = None, expected=_UNCHECKED) -> None:
         today = today or date.today()
         self.save({
             "schema": CHECKLIST_SCHEMA,
             "periods": _period_tokens(today),
             "items": default_items(),
-        })
+        }, expected=expected)
 
     def completion(self, *, today: date | None = None) -> dict[str, tuple[int, int]]:
         payload = self.load(today=today)

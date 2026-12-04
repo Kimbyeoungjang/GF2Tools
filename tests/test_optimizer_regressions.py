@@ -7,7 +7,7 @@ from gfl2tool.models import Doll, Remolding, RemoldingSlot
 from gfl2tool.repository import Repository
 from gfl2tool.services.optimizer import EquipmentOptimizer
 
-CURRENT_GOLDEN_SHA256 = "6f514d561b80f475fcda621fb2f53072e8bb1cbbff9944a0dcf73a819ef8507f"
+CURRENT_GOLDEN_SHA256 = "21ff735fb530e6738258469e7b89a17cfa1a0b3ceac38e9dee1b9f4b5e6f56e4"
 
 
 def _piece(uid: str, rid: int, specs: list[tuple[str, str, int]]) -> Remolding:
@@ -30,7 +30,7 @@ def _piece(uid: str, rid: int, specs: list[tuple[str, str, int]]) -> Remolding:
 
 def _canonical(value):
     if isinstance(value, dict):
-        return {key: _canonical(item) for key, item in sorted(value.items())}
+        return {key: _canonical(item) for key, item in sorted(value.items()) if key != "solver"}
     if isinstance(value, list):
         return [_canonical(item) for item in value]
     if isinstance(value, float):

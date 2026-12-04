@@ -344,12 +344,16 @@ class TacticGridWidget(QWidget):
         *,
         editable: bool = True,
         move_only: bool = False,
+        resize_boss_handle: bool = False,
     ):
         super().__init__(parent)
         self.tactic = tactic
         self.step_index = 0
         self.editable = bool(editable)
         self.move_only = bool(move_only)
+        self.resize_boss_handle = bool(resize_boss_handle)
+        self._resizing_boss: TacticMarker | None = None
+        self._resize_changed = False
         self.tool = "move"
         self.unit_label = "마"
         self.unit_key = ""
@@ -479,6 +483,39 @@ class TacticGridWidget(QWidget):
             return None
         return max(candidates, key=lambda marker: (priority.get(marker.kind, 0), step.markers.index(marker)))
 
+    def _boss_resize_hit(self, pos: QPoint) -> TacticMarker | None:
+        """Find only the visible bottom-right grip, not the full boss rectangle."""
+        if not (self.resize_boss_handle and self.editable and self.tool == "move"):
+            return None
+        rows, cols = self._grid_size()
+        board = self._board()
+        cw, ch = board.width() / cols, board.height() / rows
+        for marker in reversed(self.tactic.steps[self.step_index].markers):
+            if marker.kind != "boss":
+                continue
+            x = board.left() + (marker.col + marker.width) * cw
+            y = board.top() + (marker.row + marker.height) * ch
+            radius = max(7.0, min(12.0, cw * 0.26, ch * 0.26))
+            if abs(pos.x() - x) <= radius and abs(pos.y() - y) <= radius:
+                return marker
+        return None
+
+    def _drag_boss_handle(self, row: int, col: int) -> bool:
+        marker = self._resizing_boss
+        if marker is None:
+            return False
+        step = self.tactic.steps[self.step_index]
+        rows, cols = self._grid_size()
+        width = max(1, min(cols - marker.col, col - marker.col + 1))
+        height = max(1, min(rows - marker.row, row - marker.row + 1))
+        if (width, height) == (marker.width, marker.height):
+            return False
+        from ..tactic_board_correction import can_resize_marker_without_overlap
+        if not can_resize_marker_without_overlap(marker, step, width=width, height=height):
+            return False
+        marker.width, marker.height = width, height
+        return True
+
     def _reset_move_drag(self) -> None:
         self._move_press_cell = None
         self._move_initial = None
@@ -533,6 +570,13 @@ class TacticGridWidget(QWidget):
         target_col = max(0, min(cols - marker.width, target_col))
         if (target_row, target_col) == (marker.row, marker.col):
             return False
+        if self.move_only and marker.kind not in {"cover", "arrow"}:
+            from ..tactic_board_correction import can_place_marker_without_overlap
+            if not can_place_marker_without_overlap(
+                marker, self.tactic.steps[self.step_index], row=target_row, col=target_col,
+                width=marker.width, height=marker.height,
+            ):
+                return False
         marker.row = target_row
         marker.col = target_col
         return True
@@ -563,6 +607,13 @@ class TacticGridWidget(QWidget):
             new_col = max(0, min(cols - marker.width, marker.col + delta_col))
             if (new_row, new_col) == (marker.row, marker.col):
                 return False
+            if self.move_only and marker.kind not in {"cover", "arrow"}:
+                from ..tactic_board_correction import can_place_marker_without_overlap
+                if not can_place_marker_without_overlap(
+                    marker, self.tactic.steps[self.step_index], row=new_row, col=new_col,
+                    width=marker.width, height=marker.height,
+                ):
+                    return False
             marker.row = new_row
             marker.col = new_col
         self._selected_origin = (marker.row, marker.col)
@@ -667,11 +718,18 @@ class TacticGridWidget(QWidget):
             event.buttons() & (Qt.MouseButton.LeftButton | Qt.MouseButton.RightButton)
         ):
             self._reset_drag()
-        if self.editable and self.tool == "move" and self._move_press_cell is None:
-            if cell is not None and self._marker_at(*cell) is not None:
+        if self.editable and self.tool == "move" and self._move_press_cell is None and self._resizing_boss is None:
+            if self._boss_resize_hit(event.position().toPoint()) is not None:
+                self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+            elif cell is not None and self._marker_at(*cell) is not None:
                 self.setCursor(Qt.CursorShape.OpenHandCursor)
             else:
                 self.unsetCursor()
+        if (self._resizing_boss is not None and cell is not None
+                and event.buttons() & Qt.MouseButton.LeftButton):
+            if self._drag_boss_handle(*cell):
+                self._resize_changed = True
+                self.update()
         if (
             self.editable
             and self.tool == "move"
@@ -708,6 +766,14 @@ class TacticGridWidget(QWidget):
     def mousePressEvent(self, event):  # noqa: N802
         if not self.editable:
             return super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            grip = self._boss_resize_hit(event.position().toPoint())
+            if grip is not None:
+                self._resizing_boss = grip
+                self._selected_marker = grip
+                self._resize_changed = False
+                self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+                return
         cell = self._cell_at(event.position().toPoint())
         if cell is None:
             return super().mousePressEvent(event)
@@ -823,6 +889,15 @@ class TacticGridWidget(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event):  # noqa: N802
+        if self._resizing_boss is not None and event.button() == Qt.MouseButton.LeftButton:
+            changed = self._resize_changed
+            self._resizing_boss = None
+            self._resize_changed = False
+            self.unsetCursor()
+            if changed:
+                self.modified.emit()
+            self.update()
+            return super().mouseReleaseEvent(event)
         self._reset_drag()
         if event.button() == Qt.MouseButton.LeftButton and self._move_press_cell is not None:
             moved = self._move_changed
@@ -863,6 +938,16 @@ class TacticGridWidget(QWidget):
                 painter.drawLine(QPointF(cell_rect.left(), cell_rect.bottom()), QPointF(cell_rect.right(), cell_rect.bottom()))
             else:
                 painter.drawLine(QPointF(cell_rect.left(), cell_rect.top()), QPointF(cell_rect.left(), cell_rect.bottom()))
+        if self.resize_boss_handle and self.editable:
+            painter.save()
+            painter.setPen(QPen(_color(theme.ACCENT, 250), 2))
+            painter.setBrush(_color(theme.ACCENT, 210))
+            for candidate in self.tactic.steps[self.step_index].markers:
+                if candidate.kind == "boss":
+                    x = board.left() + (candidate.col + candidate.width) * board.width() / cols
+                    y = board.top() + (candidate.row + candidate.height) * board.height() / rows
+                    painter.drawRect(QRectF(x - 6, y - 6, 12, 12))
+            painter.restore()
         if self._selected_marker is not None:
             marker = self._selected_marker
             if marker.kind == "arrow":

@@ -76,7 +76,7 @@ def test_all_reference_rows_are_well_formed():
     assert {item.base for item in items} == {40, 60, 100}
 
     names = preference_names()
-    assert len(names) == 65
+    assert len(names) == 67
     for name in names:
         profile, known = preference_profile(name)
         assert known

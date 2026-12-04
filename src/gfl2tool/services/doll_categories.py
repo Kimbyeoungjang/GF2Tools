@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Iterable
 
 from ..atomic_io import atomic_write_json
+from ..user_json import read_user_json
 
 MAX_DOLL_CATEGORIES = 64
 MAX_DOLLS_PER_CATEGORY = 256
@@ -39,12 +39,18 @@ class DollCategoryStore:
                 break
         return out
 
+    @staticmethod
+    def _valid(raw):
+        return (type(raw.get('schema')) is int and raw['schema'] == 1 and isinstance(raw.get('categories'), dict) and all(isinstance(v, list) for v in raw['categories'].values()))
+
     def load(self) -> dict[str, list[str]]:
         if not self.path.is_file():
             return {}
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raw = read_user_json(self.path, self._valid)
+        except ValueError:
+            return {}
+        if raw is None:
             return {}
         rows = raw.get("categories") if isinstance(raw, dict) else None
         if not isinstance(rows, dict):
@@ -60,6 +66,7 @@ class DollCategoryStore:
         return result
 
     def save(self, categories: dict[str, Iterable[str]]) -> Path:
+        read_user_json(self.path, self._valid)
         cleaned: dict[str, list[str]] = {}
         for raw_name, raw_keys in categories.items():
             name = self._clean_name(raw_name)

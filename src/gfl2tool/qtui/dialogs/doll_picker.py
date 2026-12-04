@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -18,7 +18,7 @@ from ...repository import Repository
 from ...services.doll_categories import DollCategoryStore
 from ..data import OwnedDollCatalog
 from ..grouped_dolls import ElementGroupedDollView
-from ..images import PortraitLoader
+from ..images import PortraitLoader, shared_portrait_loader
 from ..models import DollListModel
 from ..theme import ELEMENT_ORDER, FACTOR_ORDER
 from ..widgets import dialog_layout, page_title
@@ -60,11 +60,9 @@ class DollPickerDialog(QDialog):
         self._selected_entry: dict | None = None
 
         self.setWindowTitle("사용 인형 선택" if self.multi_select else "인형 선택")
-        self.resize(1080, 780)
-        self.setMinimumSize(860, 640)
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
 
-        root = dialog_layout(self)
+        root = dialog_layout(self, preferred=(1080, 780), minimum=(860, 640))
         root.addWidget(
             page_title(
                 "사용 인형 선택" if self.multi_select else "인형 선택",
@@ -93,6 +91,7 @@ class DollPickerDialog(QDialog):
         self._connect_signals()
         self._restore_initial_selection(selected_id)
         self._build_buttons(root)
+        self._start_portrait_batch()
 
     def _build_toolbar(self, root, factor_names: dict, element_names: dict) -> None:
         toolbar = QHBoxLayout()
@@ -160,6 +159,10 @@ class DollPickerDialog(QDialog):
             multi_select=self.multi_select,
             show_favorite=False,
         )
+        self.loading = QLabel('인형 썸네일 불러오는 중…')
+        self.loading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        root.addWidget(self.loading, 1)
+        self.groups.hide()
         root.addWidget(self.groups, 1)
 
     def _connect_signals(self) -> None:
@@ -190,9 +193,58 @@ class DollPickerDialog(QDialog):
         )
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText("선택")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
+        self._ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+
+    def _start_portrait_batch(self) -> None:
+        paths = {str(entry.get('portrait_path')) for row in range(self.model.rowCount())
+                 if (entry := self.model.entry(row)) and entry.get('portrait_path')}
+        self._portrait_batch = paths
+        self.portraits.reserve(len(paths))
+        self._ok_button.setEnabled(False)
+        self.portraits.imageReady.connect(self._portrait_batch_event)
+        self.portraits.imageFailed.connect(self._portrait_batch_event)
+        # Use a single queued callback; never create one timer per portrait.
+        QTimer.singleShot(0, self._request_portrait_batch)
+        self._portrait_deadline = QTimer(self)
+        self._portrait_deadline.setSingleShot(True)
+        self._portrait_deadline.timeout.connect(self._finish_portrait_batch)
+        self._portrait_deadline.start(45_000)
+        self.finished.connect(self._discard_portrait_batch)
+
+    def _request_portrait_batch(self) -> None:
+        if not hasattr(self, "_portrait_batch"):
+            return
+        for path in self._portrait_batch:
+            self.portraits.request(path)
+        self._portrait_batch_event()
+
+    def _portrait_batch_event(self, *_):
+        if not hasattr(self, '_portrait_batch'):
+            return
+        total = len(self._portrait_batch)
+        done = sum(self.portraits.settled(path) for path in self._portrait_batch)
+        self.loading.setText(f'인형 썸네일 불러오는 중… {done}/{total}')
+        if done == total:
+            self._finish_portrait_batch()
+
+    def _discard_portrait_batch(self, *_):
+        if not hasattr(self, '_portrait_batch'):
+            return
+        self._portrait_deadline.stop()
+        self.portraits.imageReady.disconnect(self._portrait_batch_event)
+        self.portraits.imageFailed.disconnect(self._portrait_batch_event)
+        del self._portrait_batch
+
+    def _finish_portrait_batch(self):
+        if not hasattr(self, '_portrait_batch'):
+            return
+        self._discard_portrait_batch()
+        self.loading.hide()
+        self.groups.show()
+        self._ok_button.setEnabled(True)
 
     def _apply_filters(self) -> None:
         if self.multi_select:
@@ -377,3 +429,28 @@ class DollPickerDialog(QDialog):
         self.result_ids = [self.result_id]
         self.result_entries = [dict(entry)]
         self.accept()
+
+
+def doll_combo_picker(repo, combo, parent, *, include_unowned=False):
+    """Add a visual roster picker without replacing the existing ID combo."""
+    from PySide6.QtWidgets import QHBoxLayout, QPushButton
+    from ..data import OwnedDollCatalog
+
+    catalog, portraits = OwnedDollCatalog(repo), shared_portrait_loader(parent)
+    button = QPushButton('인형 선택')
+    def select():
+        available = {combo.itemData(i) for i in range(combo.count())}
+        entries = catalog.all_reference_entries_with_portraits() if include_unowned else catalog.entries_with_portraits()
+        excluded = {entry['doll_id'] for entry in entries if entry['doll_id'] not in available}
+        dialog = DollPickerDialog(repo, catalog, portraits, selected_id=combo.currentData(),
+                                  include_unowned=include_unowned, excluded_ids=excluded, parent=parent)
+        if dialog.exec() == dialog.DialogCode.Accepted and dialog.result_entries:
+            index = combo.findData(dialog.result_entries[0]['doll_id'])
+            if index >= 0:
+                combo.setCurrentIndex(index)
+    button.clicked.connect(select)
+    combo.currentIndexChanged.connect(lambda: button.setEnabled(combo.isEnabled() and combo.count() > 0))
+    row = QHBoxLayout()
+    row.addWidget(combo, 1)
+    row.addWidget(button)
+    return row, button

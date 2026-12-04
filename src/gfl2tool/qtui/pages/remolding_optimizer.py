@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import json
 from typing import Any
 
 from PySide6.QtCore import QSize, Qt, QThreadPool, QTimer
@@ -10,15 +11,19 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QMenu,
     QPushButton,
+    QProgressBar,
     QSpinBox,
     QSplitter,
     QTableView,
     QTextBrowser,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -29,6 +34,7 @@ from ...services.remolding_recommendation import (
     RemoldingRecommendationService,
 )
 from ...services.doll_categories import DollCategoryStore
+from ...services.remote_assets import doll_core_icon_path
 from ...services.remolding_allocation_priority import RemoldingAllocationPriorityStore
 from ...services.dolls import DollCharacterResolver
 from ...services.recommendation_profiles import (
@@ -36,6 +42,7 @@ from ...services.recommendation_profiles import (
     export_recommendation_profiles,
     import_recommendation_profiles,
 )
+from ..app_settings import AppSettings
 from ..data import OwnedDollCatalog
 from ..dialogs.category_assign import DollCategoryAssignDialog
 from ..dialogs.remolding_characters import DummyCharactersDialog, SelectedRemoldingCharacterDialog
@@ -49,9 +56,11 @@ from ..images import PortraitLoader
 from ..theme import ELEMENT_ORDER, FACTOR_ORDER
 from ..jobs.revision import result_is_current
 from ..jobs.remolding_optimizer import (
-    allocate_owned_remoldings,
+    EXHAUSTIVE_UI_LIMIT,
+    estimate_owned_remolding_allocations, remolding_progress_state,
+    allocate_owned_remoldings, run_remolding_job,
     best_remolding_set,
-    score_owned_remoldings,
+    score_owned_remoldings, read_allocation_archive, write_allocation_archive,
 )
 from ..models import (
     DataTableModel,
@@ -63,10 +72,11 @@ from ..widgets import (
     PortraitLabel,
     ResultDialog,
     configure_table_view,
+    set_technical_columns_visible,
     page_layout,
     show_error,
 )
-from ..workers import CancellableWorkerHandle, run_cancellable_worker
+from ..workers import CancellableWorkerHandle, run_cancellable_worker, run_cancellable_progress_worker
 from .base import DeferredRefreshPage
 
 
@@ -87,11 +97,13 @@ class RemoldingOptimizerPage(DeferredRefreshPage):
         self.portraits = portraits
         self.pool = QThreadPool.globalInstance()
         self.category_store = DollCategoryStore(repo.path.parent)
+        self._category_snapshot: dict[str, list[str]] | None = None
         self.priority_store = RemoldingAllocationPriorityStore(repo.path.parent)
 
         self._selected_key: str | None = None
         self._selected_entry: dict[str, Any] | None = None
         self._selected_portrait_path = ""
+        self._selected_core_path = ""
         self._refresh_token: tuple[int, int] | None = None
         self._svc_token: tuple[int, int] | None = None
         self._svc_cache: RemoldingRecommendationService | None = None
@@ -100,11 +112,13 @@ class RemoldingOptimizerPage(DeferredRefreshPage):
         self._owned_piece_token: tuple[int, int] | None = None
         self._owned_piece_snapshot: list[dict[str, Any]] | None = None
         self._owned_score_cache: OrderedDict[
-            tuple[tuple[int, int], str], list[dict[str, Any]]
+            tuple[tuple[int, int], str], tuple[list[dict[str, Any]], int]
         ] = OrderedDict()
         self._owned_job: CancellableWorkerHandle | None = None
         self._best_job: CancellableWorkerHandle | None = None
         self._all_job: CancellableWorkerHandle | None = None
+        self._allocation_preflight = None
+        self._allocation_count_payload = None
         self._allocation_busy_button: BusyButton | None = None
         self._allocation_result_title = "전체 리몰딩 자동 배치"
         self._applied_calculation_level = 60
@@ -144,7 +158,7 @@ class RemoldingOptimizerPage(DeferredRefreshPage):
         filters.addWidget(self.category_filter)
 
         filters.addSpacing(8)
-        filters.addWidget(QLabel("전역 계산 레벨"))
+        filters.addWidget(QLabel("전역 코어 계산 레벨"))
         self.calculation_level = QSpinBox()
         self.calculation_level.setRange(1, 60)
         self.calculation_level.setPrefix("Lv.")
@@ -161,22 +175,15 @@ class RemoldingOptimizerPage(DeferredRefreshPage):
         filters.addWidget(self.calculation_level_apply)
         root.addLayout(filters)
 
-        category_actions = QHBoxLayout()
-        category_label = QLabel("선택 인형 카테고리")
-        category_label.setObjectName("Muted")
-        category_actions.addWidget(category_label)
-        self.category_add = QPushButton("카테고리 지정")
-        self.category_remove = QPushButton("카테고리에서 제거")
-        self.category_add.setToolTip(
-            "현재 선택한 인형을 기존 또는 새 사용자 카테고리에 추가합니다."
-        )
-        self.category_remove.setToolTip(
-            "선택한 인형을 현재 카테고리에서 제거합니다. 빈 카테고리는 자동으로 삭제됩니다."
-        )
-        category_actions.addWidget(self.category_add)
-        category_actions.addWidget(self.category_remove)
-        category_actions.addStretch(1)
-        root.addLayout(category_actions)
+        category_actions = QToolButton()
+        category_actions.setText("카테고리 관리")
+        category_actions.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(category_actions)
+        self.category_add = menu.addAction("카테고리 지정")
+        self.category_remove = menu.addAction("카테고리에서 제거")
+        self.category_remove.setEnabled(False)
+        category_actions.setMenu(menu)
+        filters.addWidget(category_actions)
 
     def _build_actions(self, root) -> None:
         primary = QHBoxLayout()
@@ -190,61 +197,61 @@ class RemoldingOptimizerPage(DeferredRefreshPage):
         self.category_all_btn.setEnabled(False)
         self.all_btn = BusyButton("전체 자동 배치")
         self.all_btn.setToolTip("보유 인형 전체를 공용 배치 우선순위에 따라 리몰딩을 중복 없이 배분합니다.")
-        self.priority_btn = QPushButton("배치 우선순위")
-        self.priority_btn.setToolTip("전체/카테고리/선택 자동 배치가 공통으로 사용하는 인형 우선순위를 설정합니다.")
-        self.calculation_method_btn = QPushButton("계산 방식")
-        self.calculation_method_btn.setToolTip("추천 점수, 현상 요구치와 자동 배치 과정을 새 창에서 자세히 설명합니다.")
-        for button in (self.best_btn, self.subset_btn, self.category_all_btn, self.all_btn):
+        settings_button = QToolButton()
+        settings_button.setText("배치 설정")
+        settings_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(settings_button)
+        self.priority_btn = menu.addAction("배치 우선순위")
+        self.calculation_method_btn = menu.addAction("계산 방식")
+        history = menu.addAction("저장한 배치 결과 열기")
+        history.triggered.connect(self._open_saved_allocation)
+        settings_button.setMenu(menu)
+        for button in (self.best_btn, self.subset_btn, self.category_all_btn, self.all_btn, settings_button):
             primary.addWidget(button)
-        primary.addSpacing(12)
-        primary.addWidget(self.priority_btn)
-        primary.addWidget(self.calculation_method_btn)
+        self.optimization_cancel = QPushButton("취소")
+        self.optimization_cancel.setEnabled(False)
+        self.optimization_cancel.clicked.connect(self._cancel_optimization)
+        primary.addWidget(self.optimization_cancel)
         primary.addStretch(1)
         root.addLayout(primary)
+        # Same progress presentation for single and multi-doll optimization.
+        self.optimization_status = QLabel('')
+        self.optimization_status.setObjectName('Muted')
+        self.optimization_status.setVisible(False)
+        root.addWidget(self.optimization_status)
+        self.optimization_progress = QProgressBar()
+        self.optimization_progress.setVisible(False)
+        self.optimization_progress.setTextVisible(True)
+        root.addWidget(self.optimization_progress)
 
         panel = QFrame()
         panel.setObjectName("PanelAlt")
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(12, 10, 12, 10)
         panel_layout.setSpacing(8)
-        heading = QHBoxLayout()
+        settings = QHBoxLayout()
         title = QLabel("선택 인형 설정")
         title.setObjectName("SectionTitle")
-        heading.addWidget(title)
-        hint = QLabel("개별 설정과 그룹 일괄 설정을 여기서 관리합니다.")
-        hint.setObjectName("Muted")
-        heading.addWidget(hint)
-        heading.addStretch(1)
-        panel_layout.addLayout(heading)
-
-        settings = QHBoxLayout()
+        settings.addWidget(title)
         self.target_btn = QPushButton("목표 스탯")
         self.character_btn = QPushButton("계산 레벨 · 장착칸")
-        self.score_btn = QPushButton("평가 기준")
-        self.bulk_settings_btn = QPushButton("카테고리 / 역할 일괄 설정…")
-        self.score_btn.setToolTip("전역 평가식과 선택 인형의 옵션별 보정을 편집합니다.")
-        self.character_btn.setToolTip("선택 인형의 개별 계산 레벨과 6개 장착칸 구성을 한 창에서 설정합니다.")
-        self.bulk_settings_btn.setToolTip("사용자 카테고리 또는 센티넬·뱅가드·불워크·서포트 단위로 설정을 일괄 적용합니다.")
-        for button in (self.target_btn, self.character_btn, self.score_btn, self.bulk_settings_btn):
+        self.character_btn.setToolTip("선택 인형의 개별 계산 레벨과 6개 장착칸을 설정합니다.")
+        advanced = QToolButton()
+        advanced.setText("고급 설정")
+        advanced.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(advanced)
+        self.score_btn = menu.addAction("평가 기준")
+        self.bulk_settings_btn = menu.addAction("카테고리 / 역할 일괄 설정…")
+        self.advanced_character_btn = menu.addAction("더미 · 고급 관리…")
+        menu.addSeparator()
+        exchange = menu.addMenu("추천값 공유")
+        self.import_targets_btn = exchange.addAction("불러오기")
+        self.export_targets_btn = exchange.addAction("내보내기")
+        advanced.setMenu(menu)
+        for button in (self.target_btn, self.character_btn, advanced):
             settings.addWidget(button)
         settings.addStretch(1)
         panel_layout.addLayout(settings)
-
-        share = QHBoxLayout()
-        share_title = QLabel("추천값 공유")
-        share_title.setObjectName("Muted")
-        share.addWidget(share_title)
-        self.import_targets_btn = QPushButton("불러오기")
-        self.export_targets_btn = QPushButton("내보내기")
-        self.advanced_character_btn = QPushButton("더미 · 고급 관리…")
-        self.import_targets_btn.setToolTip("다른 사용자가 내보낸 전체 캐릭터 목표 스탯을 불러옵니다.")
-        self.export_targets_btn.setToolTip("전체 기본 캐릭터의 현재 목표 스탯을 공유용 JSON으로 저장합니다.")
-        self.advanced_character_btn.setToolTip("가상 조건 시험용 더미 인형과 고급 캐릭터 프로필을 관리합니다.")
-        share.addWidget(self.import_targets_btn)
-        share.addWidget(self.export_targets_btn)
-        share.addStretch(1)
-        share.addWidget(self.advanced_character_btn)
-        panel_layout.addLayout(share)
         root.addWidget(panel)
 
     def _build_content(self, root) -> None:
@@ -305,6 +312,11 @@ class RemoldingOptimizerPage(DeferredRefreshPage):
         self.selected_portrait = PortraitLabel()
         self.selected_portrait.setFixedSize(168, 168)
         self.selected_portrait.setToolTip("현재 선택된 인형")
+        self.selected_core = PortraitLabel()
+        self.selected_core.setFixedSize(100, 100)
+        self.selected_core.setToolTip("리몰딩 코어")
+        self.selected_core.hide()
+        header.addWidget(self.selected_core, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self.selected_portrait, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.selection_panel)
 
@@ -347,8 +359,12 @@ class RemoldingOptimizerPage(DeferredRefreshPage):
         self.owned = QTableView()
         self.owned.setModel(self.owned_model)
         configure_table_view(self.owned, widths={0: 170, 1: 90})
+        self.apply_runtime_settings()
         layout.addWidget(self.owned, 1)
         tabs.addTab(page, "보유 리몰딩 점수")
+
+    def apply_runtime_settings(self) -> None:
+        set_technical_columns_visible(self.owned, (0,), AppSettings().developer_mode())
 
     def _calculation_level(self) -> int:
         return max(1, min(60, int(self._applied_calculation_level)))
@@ -358,6 +374,7 @@ class RemoldingOptimizerPage(DeferredRefreshPage):
         self.calculation_level_apply.setEnabled(pending != self._calculation_level())
 
     def _apply_calculation_level(self) -> None:
+        self._cancel_optimization()
         self._applied_calculation_level = max(1, min(60, int(self.calculation_level.value())))
         self.calculation_level_apply.setEnabled(False)
         self._level_changed()
@@ -381,12 +398,10 @@ class RemoldingOptimizerPage(DeferredRefreshPage):
         requirements = svc.phenomenon_requirements(key)
         rules = reference.remolding_rules()
         stage_order = list(rules.get("phenomenon_stage_order") or [])
-        level_requirements = {
-            str(stage): int(level)
-            for stage, level in (rules.get("phenomenon_level_requirements") or {}).items()
-        }
+        level_requirements = svc.phenomenon_level_requirements(key)
         selected_level = self._resolved_level(svc, key)
-        selected_stage = svc.phenomenon_stage_for_level(selected_level)
+        selected_stage = svc.phenomenon_stage_for_level(selected_level, key)
+        threshold_source = "게임 Table" if svc.phenomenon_source(key) == "game_table" else "기존 기준"
         score_config = svc.get_score_config()
         grades = score_config.get("grades", {})
         multipliers = score_config.get("multipliers", {})
@@ -433,21 +448,21 @@ overcap = max(0, raw level - maxLevel)</pre>
             <p><b>현재 등급점수:</b> {grade_text}</p>
             <p><b>현재 배수:</b> {multiplier_text}</p>
             <p>주옵션 계열이 해당 인형의 장착 계열에 없거나, 속성 전용 옵션의 속성이 인형과 다르거나, 사용자가 제외한 옵션은 추천 후보에서 제외합니다. 부옵션은 실제 보유 리몰딩에서 다른 계열 조합이 가능하므로 주옵션처럼 계열만으로 버리지 않습니다.</p>
-            <h3>3. 레벨별 현상 요구치</h3>
-            <p>계산 레벨은 Lv.0 / 10 / 20 / 30 / 45 / 60 여섯 구간을 사용합니다. 각 구간에서 해당 현상 단계의 센티널·뱅가드·불워크·서포트 요구치를 목표로 계산합니다.</p>
+            <h3>3. 레벨별 현상 요구치 ({threshold_source})</h3>
+            <p>계산 레벨은 코어 Lv.1 / 10 / 20 / 30 / 45 / 60 구간을 사용합니다. (이전 기준 데이터의 배아는 Lv.0으로 표시될 수 있습니다.) 각 구간에서 해당 현상 단계의 센티널·뱅가드·불워크·서포트 요구치를 목표로 계산합니다.</p>
             <table cellspacing="0" cellpadding="6" border="1">
               <tr><th>현상</th><th>레벨</th><th>{name} 요구치</th></tr>
               {''.join(rows)}
             </table>
             <p>현상 계열 수치는 6개 리몰딩의 모든 옵션에서 센티널·뱅가드·불워크·서포트 기여 Lv.를 각각 합산합니다.</p>
             <pre>계열 누적 Lv = Σ(해당 계열 옵션의 +1/+2/+3 기여)
-단계 충족 = 캐릭터 레벨 ≥ 단계 최소 레벨 AND 모든 계열 누적 Lv ≥ 단계 요구치</pre>
+단계 충족 = 계산용 코어 레벨 ≥ 단계 최소 레벨 AND 모든 계열 누적 Lv ≥ 단계 요구치</pre>
             <h3>4. 자동 배치 계산 우선순위</h3>
             <ol>
-              <li><b>현상:</b> 선택한 Lv.0/10/20/30/45/60에 해당하는 단계의 부족 수치를 먼저 줄입니다.</li>
+              <li><b>현상:</b> 선택한 코어 Lv.1/10/20/30/45/60에 해당하는 단계의 부족 수치를 먼저 줄입니다.</li>
               <li><b>목표 옵션:</b> 사용자가 지정한 목표 Lv.를 우선순위 그룹 순서대로 최대한 충족합니다.</li>
               <li><b>추천 점수:</b> 위 조건이 같은 후보끼리는 합산 추천 점수가 높은 배치를 선택합니다.</li>
-              <li><b>물리 제약:</b> 같은 리몰딩 UID는 한 번만 사용할 수 있고, 캐릭터별 계열 장착칸 수를 넘지 않습니다.</li>
+              <li><b>물리 제약:</b> 같은 리몰딩은 한 번만 사용하며 인형별 계열 장착칸 수를 넘지 않습니다.</li>
             </ol>
             <p>즉 추천 점수가 조금 더 높더라도 현상 단계나 더 높은 우선순위 목표를 깨뜨리는 조합은 선택하지 않습니다.</p>
             <h3>5. 인형별 배치 우선순위</h3>
@@ -486,44 +501,41 @@ overcap = max(0, raw level - maxLevel)</pre>
         self.category_filter.currentIndexChanged.connect(self._filter)
         self.calculation_level.valueChanged.connect(self._calculation_level_pending)
         self.calculation_level_apply.clicked.connect(self._apply_calculation_level)
-        self.category_add.clicked.connect(self._assign_selected_category)
-        self.category_remove.clicked.connect(self._remove_selected_from_category)
+        self.category_add.triggered.connect(self._assign_selected_category)
+        self.category_remove.triggered.connect(self._remove_selected_from_category)
         self.groups.entrySelected.connect(self._selected)
         self.best_btn.clicked.connect(self._best)
         self.category_all_btn.clicked.connect(self._category_all)
         self.all_btn.clicked.connect(self._all)
-        self.priority_btn.clicked.connect(self._edit_allocation_priority)
-        self.calculation_method_btn.clicked.connect(self._open_calculation_method)
+        self.priority_btn.triggered.connect(self._edit_allocation_priority)
+        self.calculation_method_btn.triggered.connect(self._open_calculation_method)
         self.target_btn.clicked.connect(self._edit_targets)
-        self.score_btn.clicked.connect(self._edit_scoring)
+        self.score_btn.triggered.connect(self._edit_scoring)
         self.subset_btn.clicked.connect(self._subset)
         self.character_btn.clicked.connect(self._character_profiles)
-        self.bulk_settings_btn.clicked.connect(self._bulk_settings)
-        self.import_targets_btn.clicked.connect(self._import_target_profiles)
-        self.export_targets_btn.clicked.connect(self._export_target_profiles)
-        self.advanced_character_btn.clicked.connect(self._advanced_character_profiles)
+        self.bulk_settings_btn.triggered.connect(self._bulk_settings)
+        self.import_targets_btn.triggered.connect(self._import_target_profiles)
+        self.export_targets_btn.triggered.connect(self._export_target_profiles)
+        self.advanced_character_btn.triggered.connect(self._advanced_character_profiles)
         self.recommend.doubleClicked.connect(
             lambda _index: self._edit_selected_override()
         )
 
     def on_deactivated(self) -> None:
         # Owned-piece scoring is useful only while this detail is visible.
-        for attr in ("_owned_job", "_best_job", "_all_job"):
-            handle = getattr(self, attr, None)
-            if handle is not None:
-                handle.cancel()
-                setattr(self, attr, None)
-        if self._allocation_busy_button is not None:
-            self._allocation_busy_button.set_busy(False)
-        self._allocation_busy_button = None
-        self.all_btn.setEnabled(True)
-        self.category_all_btn.setEnabled(bool(self.category_filter.currentData()))
-        self.priority_btn.setEnabled(True)
-        self.priority_btn.setEnabled(True)
+        if self._owned_job is not None:
+            self._owned_job.cancel()
+            self._owned_job = None
+        self._cancel_optimization()
         self._detail_serial += 1
         self._detail_render_token = None
 
     def invalidate_cache(self) -> None:
+        self._cancel_optimization()
+        self._detail_serial += 1
+        if self._owned_job is not None:
+            self._owned_job.cancel()
+            self._owned_job = None
         self._refresh_token = None
         self._svc_token = None
         self._svc_cache = None
@@ -535,7 +547,7 @@ overcap = max(0, raw level - maxLevel)</pre>
 
     def _filter(self) -> None:
         category = str(self.category_filter.currentData() or "").strip()
-        allowed = self.category_store.keys(category) if category else None
+        allowed = set((self._category_snapshot or {}).get(category, [])) if category else None
         self.groups.set_filters(
             query=self.search.text(),
             factor=str(self.factor_filter.currentData() or ""),
@@ -545,25 +557,28 @@ overcap = max(0, raw level - maxLevel)</pre>
         )
         self.category_remove.setEnabled(bool(category))
         if hasattr(self, "category_all_btn"):
-            self.category_all_btn.setEnabled(bool(category) and self._all_job is None)
+            self.category_all_btn.setEnabled(bool(category) and not self._optimization_active())
 
     def _refresh_category_filter(self) -> None:
         if not hasattr(self, "category_filter"):
             return
+        categories = self.category_store.load()
+        if categories == self._category_snapshot:
+            return
+        self._category_snapshot = categories
         current = str(self.category_filter.currentData() or "")
-        names = self.category_store.names()
         self.category_filter.blockSignals(True)
         self.category_filter.clear()
         self.category_filter.addItem("카테고리 전체", "")
-        for name in names:
-            self.category_filter.addItem(f"{name} ({len(self.category_store.keys(name))})", name)
+        for name in sorted(categories, key=str.casefold):
+            self.category_filter.addItem(f"{name} ({len(categories[name])})", name)
         index = self.category_filter.findData(current)
         self.category_filter.setCurrentIndex(index if index >= 0 else 0)
         self.category_filter.blockSignals(False)
         has_category = bool(self.category_filter.currentData())
         self.category_remove.setEnabled(has_category)
         if hasattr(self, "category_all_btn"):
-            self.category_all_btn.setEnabled(has_category and self._all_job is None)
+            self.category_all_btn.setEnabled(has_category and not self._optimization_active())
 
     def _assign_selected_category(self) -> None:
         key = str(self._selected_key or "")
@@ -579,6 +594,7 @@ overcap = max(0, raw level - maxLevel)</pre>
         except Exception as exc:
             show_error(self, "인형 카테고리 저장 실패", exc)
             return
+        self._cancel_optimization()
         self._refresh_category_filter()
         self._filter()
 
@@ -592,13 +608,14 @@ overcap = max(0, raw level - maxLevel)</pre>
         except Exception as exc:
             show_error(self, "인형 카테고리 저장 실패", exc)
             return
+        self._cancel_optimization()
         self._refresh_category_filter()
         self._filter()
 
     def _prepare_entries(self):
         entries: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for raw in self.catalog.entries_with_portraits():
+        for raw in self.catalog.all_reference_entries_with_portraits():
             if not raw.get("character_key"):
                 continue
             entry = dict(raw)
@@ -662,8 +679,10 @@ overcap = max(0, raw level - maxLevel)</pre>
             self._refresh_token = token
             if previous_key:
                 self._restore_character_selection(previous_key)
-
+        else:
+            self._filter()
         if self._selected_key:
+            self._render_selected_portrait()
             self._refresh_detail()
         else:
             self.groups.select_first()
@@ -675,6 +694,8 @@ overcap = max(0, raw level - maxLevel)</pre>
         key = str(entry.get("character_key") or "")
         if not key:
             return
+        if key != self._selected_key and self._best_job is not None:
+            self._cancel_optimization()
         self._selected_key = key
         self._selected_entry = dict(entry)
         self._render_selected_portrait()
@@ -688,10 +709,19 @@ overcap = max(0, raw level - maxLevel)</pre>
         self.selected_portrait.set_image(image, 164, 164)
         if path and image is None:
             self.portraits.request(path)
+        core_path = doll_core_icon_path(self.repo.path.parent, entry.get("doll_id"))
+        self._selected_core_path = str(core_path or "")
+        self.selected_core.setVisible(bool(core_path))
+        core_image = self.portraits.get(self._selected_core_path) if core_path else None
+        self.selected_core.set_image(core_image, 96, 96)
+        if core_path and core_image is None:
+            self.portraits.request(self._selected_core_path)
 
     def _selected_image_ready(self, path: str, image) -> None:
         if str(path) == self._selected_portrait_path:
             self.selected_portrait.set_image(image, 164, 164)
+        if str(path) == self._selected_core_path:
+            self.selected_core.set_image(image, 96, 96)
 
     def _refresh_detail(self):
         key = self._selected_key
@@ -724,11 +754,18 @@ overcap = max(0, raw level - maxLevel)</pre>
             f"{factor_names.get(item['factorType'], item['factorType'])} {item['count']}"
             for item in character.get("slotDistribution", [])
         )
+        origin = str(character.get("profileSource") or "")
+        warning = (
+            "\n임시 장착칸 구성 · 고급 관리에서 실제 장착칸 확인 및 수정"
+            if origin in {"role_fallback", "user_configured"} and not character.get("imagoformType")
+            else "\n규칙 정보 없음 · 고급 관리에서 병과/장착칸/속성을 설정하세요"
+            if origin == "manual_required" else ""
+        )
         self.info.setText(
             f"{character.get('nameKR')} · "
-            f"{factor_names.get(character.get('dollType'), character.get('dollType'))} · "
-            f"{element_names.get(character.get('elementType'), character.get('elementType'))} · "
-            f"{distribution}"
+            f"{factor_names.get(character.get('dollType'), character.get('dollType') or '병과 미확인')} · "
+            f"{element_names.get(character.get('elementType'), character.get('elementType') or '속성 미확인')} · "
+            f"{distribution or '장착칸 미설정'}{warning}"
         )
 
     def _render_target_summary(self, svc: RemoldingRecommendationService, key: str) -> None:
@@ -790,7 +827,7 @@ overcap = max(0, raw level - maxLevel)</pre>
         cached = self._owned_score_cache.get(cache_key)
         if cached is not None:
             self._owned_score_cache.move_to_end(cache_key)
-            self._render_owned_scores(cached)
+            self._render_owned_scores(cached[0], total=cached[1])
             return
 
         self.owned_title.setText("보유 리몰딩 점수 · 계산 중…")
@@ -806,7 +843,7 @@ overcap = max(0, raw level - maxLevel)</pre>
         serial: int,
         state_token: tuple[int, int],
     ) -> None:
-        if serial != self._detail_serial or key != self._selected_key:
+        if not self.page_active or serial != self._detail_serial or key != self._selected_key:
             return
         db = str(self.repo.path)
         snapshot = (
@@ -814,21 +851,24 @@ overcap = max(0, raw level - maxLevel)</pre>
             if self._owned_piece_token == state_token
             else None
         )
-        self._owned_job = run_cancellable_worker(
-            self.pool,
-            lambda should_cancel: score_owned_remoldings(
-                db,
-                key,
-                serial=serial,
-                state_token=state_token,
-                snapshot=snapshot,
-                should_cancel=should_cancel,
-            ),
-            on_result=self._owned_score_ready,
-            on_error=lambda error, k=key, s=serial: self._owned_score_failed(
-                k, s, error
-            ),
-        )
+        try:
+            self._owned_job = run_cancellable_worker(
+                self.pool,
+                lambda should_cancel: score_owned_remoldings(
+                    db,
+                    key,
+                    serial=serial,
+                    state_token=state_token,
+                    snapshot=snapshot,
+                    should_cancel=should_cancel,
+                ),
+                on_result=self._owned_score_ready,
+                on_error=lambda error, k=key, s=serial: self._owned_score_failed(
+                    k, s, error
+                ),
+            )
+        except Exception as exc:
+            self._owned_score_failed(key, serial, str(exc))
 
     def _owned_score_ready(self, payload) -> None:
         key, serial, state_token, pieces, rows, cancelled = payload
@@ -837,6 +877,8 @@ overcap = max(0, raw level - maxLevel)</pre>
 
         # Superseded jobs may contain partial rows. Never cache them.
         if cancelled or tuple(state_token) != self.repo.state_token():
+            return
+        if int(serial) != self._detail_serial or str(key) != self._selected_key:
             return
 
         if self._owned_piece_token != state_token:
@@ -849,19 +891,19 @@ overcap = max(0, raw level - maxLevel)</pre>
             )
 
         cache_key = (state_token, str(key))
-        self._owned_score_cache[cache_key] = list(rows or [])
+        visible = (rows or [])[:self.OWNED_SCORE_LIMIT]
+        total = len(rows or [])
+        self._owned_score_cache[cache_key] = (visible, total)
         self._owned_score_cache.move_to_end(cache_key)
         while len(self._owned_score_cache) > self.OWNED_SCORE_CACHE_SIZE:
             self._owned_score_cache.popitem(last=False)
 
-        if int(serial) != self._detail_serial or str(key) != self._selected_key:
-            return
-        self._render_owned_scores(rows)
+        self._render_owned_scores(visible, total=total)
 
-    def _render_owned_scores(self, rows) -> None:
+    def _render_owned_scores(self, rows, *, total: int) -> None:
         options = reference.remolding_options()
         prepared: list[dict[str, Any]] = []
-        for row in list(rows or [])[: self.OWNED_SCORE_LIMIT]:
+        for row in rows:
             attributes: list[str] = []
             for slot in row.get("slots", []):
                 meta = options.get(str(slot.get("option_key") or ""), {})
@@ -881,7 +923,6 @@ overcap = max(0, raw level - maxLevel)</pre>
                 }
             )
 
-        total = len(rows or [])
         self.owned_model.set_rows(prepared)
         if total <= self.OWNED_SCORE_LIMIT:
             label = f"보유 리몰딩 점수 · {total:,}개"
@@ -898,32 +939,130 @@ overcap = max(0, raw level - maxLevel)</pre>
         if serial == self._detail_serial and key == self._selected_key:
             self.owned_title.setText("보유 리몰딩 점수 · 계산 실패")
 
+    def _optimization_progress(self, raw: str) -> None:
+        """Read-only status on the GUI thread. Uncountable phases stay indeterminate."""
+        handle = self._best_job or self._all_job
+        if handle is None or handle.cancelled:
+            return
+        try:
+            detail, total, done = remolding_progress_state(json.loads(raw))
+            self.optimization_status.setText(detail)
+            self.optimization_progress.setRange(0, total)
+            self.optimization_progress.setValue(done)
+            self.optimization_progress.setFormat("현재 단계 %p%" if total else "단계 진행 중 · 전체 진행률 미산정")
+        except (ValueError, TypeError, AttributeError):
+            return
+
+    def _optimization_active(self) -> bool:
+        return self._best_job is not None or self._all_job is not None
+
+    def _cancel_optimization(self) -> None:
+        handle = self._best_job or self._all_job
+        if handle is not None:
+            handle.cancel()
+            self.optimization_cancel.setEnabled(False)
+            self.optimization_status.setText("취소 요청됨 · 계산 종료 중")
+
+    def _optimization_start(self) -> None:
+        for button in (self.best_btn, self.subset_btn, self.all_btn, self.category_all_btn, self.priority_btn):
+            button.setEnabled(False)
+        self.optimization_cancel.setEnabled(True)
+        self.optimization_status.setText('리몰딩 데이터 준비')
+        self.optimization_status.setVisible(True)
+        self.optimization_progress.setVisible(True)
+        self.optimization_progress.setRange(0, 0)
+        self.optimization_progress.setFormat("단계 진행 중 · 전체 진행률 미산정")
+
+    def _optimization_finish(self) -> None:
+        self.optimization_progress.setRange(0, 1)
+        self.optimization_progress.setValue(1)
+        self.optimization_progress.hide()
+        self.optimization_cancel.setEnabled(False)
+        self.best_btn.setEnabled(True)
+        self.subset_btn.setEnabled(True)
+        self.all_btn.setEnabled(True)
+        self.category_all_btn.setEnabled(bool(self.category_filter.currentData()))
+        self.priority_btn.setEnabled(True)
+
+    def _optimization_error(self, error: str) -> None:
+        handle = self._best_job or self._all_job
+        if handle is not None and handle.cancelled:
+            return
+        self.optimization_status.setText("계산 실패")
+        if self.page_active:
+            show_error(self, "계산 실패", error)
+
+    @staticmethod
+    def _solver_summary(result: dict[str, Any]) -> str:
+        solver = result.get('solver') or {}
+        backend = str(solver.get('backend') or 'heuristic')
+        removed = int(solver.get('equivalent_candidates_removed') or 0)
+        reduced = f' · 동등 후보 {removed}개 축소' if removed > 0 else ''
+        if solver.get('optimal'):
+            return ('전수탐색' if backend == 'exhaustive' else '정수 최적화') + ' · 최적해 확인' + reduced
+        reason = {
+            'unavailable': '정수 최적화 모듈 없음',
+            'heuristic_only': '빠른 휴리스틱 모드',
+            'model_too_large': '정수 모델 한도 초과',
+            'model_error': '정수 모델 계산 오류',
+            'metric_mismatch': '독립 점수 검증 불일치',
+            'oracle_mismatch': '전수탐색 검증 불일치',
+            'feasible': '탐색 한도 내 후보 확보',
+            'unknown': '제한 시간 내 증명 실패',
+            'time_limit': '정수 최적화 제한 시간 초과',
+            'rounded_objective': '점수 정수화 정밀도 증명 부족',
+            'unsupported_eligibility': '장착 가능 후보 검증 부족',
+            'invalid_inventory': '보유 자료 검증 실패',
+        }.get(str(solver.get('attempt_status') or solver.get('status')), '탐색 증명 미완료')
+        if solver.get('rules_complete') is False:
+            reason = '현상 발동 규칙 자료 부족'
+        method = {'exhaustive':'전수탐색', 'cp-sat':'정수 최적화', 'heuristic':'제한 탐색'}.get(backend, '계산 방식 미확인')
+        return f'{method} · 최적해 미보장 ({reason})' + reduced
+
+
     def _best(self) -> None:
         key = self._selected_key
-        if not key:
+        if not key or self._optimization_active():
             return
-        self.best_btn.set_busy(True, "계산 중…")
+        self._start_allocation([key], "리몰딩 6개 추천", self.best_btn)
+
+    def _launch_best(self, key, search_mode):
+        level = self._calculation_level()
         db = str(self.repo.path)
         request_token = self.repo.state_token()
-        self._best_job = run_cancellable_worker(
-            self.pool,
-            lambda should_cancel: best_remolding_set(
-                db,
-                key,
-                request_token,
-                character_level_override=self._calculation_level(),
-                should_cancel=should_cancel,
-            ),
-            on_result=self._best_ready,
-            on_error=lambda error: show_error(self, "계산 실패", error),
-            on_finished=self._best_finished,
-        )
+        self.best_btn.set_busy(True, "계산 중…")
+        self._optimization_start()
+        try:
+            self._best_job = run_cancellable_progress_worker(
+                self.pool,
+                lambda progress, should_cancel: run_remolding_job(
+                    best_remolding_set, db,
+                    key,
+                    request_token,
+                    character_level_override=level,
+                    should_cancel=should_cancel,
+                    search_mode=search_mode or "auto",
+                    on_progress=lambda event: progress(json.dumps(event, ensure_ascii=False)),
+                ),
+                on_progress=self._optimization_progress,
+                on_result=self._best_ready,
+                on_error=self._optimization_error,
+                on_finished=self._best_finished,
+            )
+        except Exception as exc:
+            self._optimization_error(str(exc))
+            self._best_finished()
 
     def _best_finished(self) -> None:
+        if self._best_job is not None and self._best_job.cancelled:
+            self.optimization_status.setText("계산 취소")
         self._best_job = None
         self.best_btn.set_busy(False)
+        self._optimization_finish()
 
     def _best_ready(self, payload) -> None:
+        if not self.page_active or self._best_job is None or self._best_job.cancelled:
+            return
         request_token, worker_start, worker_end, result = payload
         if not result_is_current(
             request_token,
@@ -931,6 +1070,7 @@ overcap = max(0, raw level - maxLevel)</pre>
             worker_end,
             self.repo.state_token(),
         ):
+            self.optimization_status.setText("계산 결과 폐기")
             if self.page_active:
                 QMessageBox.information(
                     self,
@@ -938,6 +1078,7 @@ overcap = max(0, raw level - maxLevel)</pre>
                     "계산 중 보유 데이터가 변경되어 결과를 폐기했습니다. 다시 계산하세요.",
                 )
             return
+        self.optimization_status.setText("계산 완료")
         self._show_best(result)
 
     def _show_best(self, result) -> None:
@@ -960,6 +1101,7 @@ overcap = max(0, raw level - maxLevel)</pre>
         dialog.add_title(
             str((result.get("character") or {}).get("nameKR") or "추천 결과")
         )
+        dialog.add_title(self._solver_summary(result))
         dialog.add_remolding_result(result, factor_names, reference.remolding_options())
         dialog.add_stats_comparison(
             phenomenon_status=phenomenon,
@@ -977,6 +1119,7 @@ overcap = max(0, raw level - maxLevel)</pre>
                 "character_key": str(entry.get("character_key") or ""),
                 "name": str(entry.get("name") or entry.get("character_key") or ""),
                 "subtitle": str(entry.get("element_label") or ""),
+                "portrait_path": str(entry.get("portrait_path") or ""),
             }
             for entry in self._prepare_entries()
             if str(entry.get("character_key") or "") in allowed
@@ -1019,32 +1162,98 @@ overcap = max(0, raw level - maxLevel)</pre>
             return
         QMessageBox.information(self, "배치 우선순위", "리몰딩 자동 배치 우선순위를 저장했습니다.")
 
+    def _allocation_mode(self, count, title):
+        count_text = f'{count:,}' if count <= EXHAUSTIVE_UI_LIMIT else '1,000,000 초과'
+        choices = ['빠르게 · 휴리스틱만', '자동 · 제한 시간 최적화', '정확 · 최적성 증명 필수']
+        prompt = (f'배정 조합 수: {count_text}\n'
+                  '자동은 정수 탐색 예산을 사용합니다. 정확 모드는 시간 제한 없이 여러 목표를 순차 증명하므로 매우 오래 걸릴 수 있습니다.\n일반 사용은 자동을 권장합니다. 정확 모드는 취소 가능하며 증명 실패 시 최적해로 표시하지 않습니다.')
+        mode, ok = QInputDialog.getItem(self, title, prompt, choices, 1, False)
+        return bool(ok), dict(zip(choices, ('fast', 'auto', 'exact'))).get(mode, 'auto')
+
     def _start_allocation(self, keys: list[str], title: str, button: BusyButton) -> None:
-        if not keys or self._all_job is not None:
+        if not keys or self._optimization_active():
             return
         ordered = self._ordered_allocation_keys(keys)
+        db = str(self.repo.path)
+        token = self.repo.state_token()
+        self._allocation_preflight = (ordered, title, button)
+        self._allocation_count_payload = None
+        self._allocation_busy_button = button
+        button.set_busy(True, "조합 수 확인 중…")
+        self._optimization_start()
+        self.optimization_status.setText("배정 조합 수 확인 중")
+
+        try:
+            self._all_job = run_cancellable_worker(
+                self.pool,
+                lambda should_cancel: estimate_owned_remolding_allocations(db, ordered, token, should_cancel),
+                on_result=self._allocation_count_ready, on_error=self._optimization_error,
+                on_finished=self._allocation_count_finished,
+            )
+        except Exception as exc:
+            self._optimization_error(str(exc))
+            self._allocation_preflight = self._allocation_count_payload = None
+            self._all_finished()
+
+    def _allocation_count_ready(self, result):
+        self._allocation_count_payload = result
+
+    def _allocation_count_finished(self):
+        cancelled = self._all_job is None or self._all_job.cancelled
+        preflight, payload = self._allocation_preflight, self._allocation_count_payload
+        self._allocation_preflight = self._allocation_count_payload = None
+        self._all_finished()
+        if cancelled or preflight is None or payload is None or not self.page_active:
+            return
+        ordered, title, button = preflight
+        request, before, after, count = payload
+        if not result_is_current(request, before, after, self.repo.state_token()):
+            self.optimization_status.setText("보유 데이터 변경 · 다시 계산하세요")
+            return
+        if type(count) is not int or count < 0:
+            self._optimization_error('리몰딩 조합 수 결과가 올바르지 않습니다.')
+            return
+        proceed, limit = self._allocation_mode(count, title)
+        if not proceed:
+            self.optimization_status.setText("계산 취소")
+            return
+        if not self.page_active or self.repo.state_token() != request or self._optimization_active():
+            self.optimization_status.setText("보유 데이터 변경 · 다시 계산하세요")
+            return
+        if button is self.best_btn:
+            self._launch_best(ordered[0], limit)
+        else:
+            self._launch_allocation(ordered, title, button, limit)
+
+    def _launch_allocation(self, ordered, title, button, search_mode):
+        level = self._calculation_level()
+        db = str(self.repo.path)
+        request_token = self.repo.state_token()
         self._allocation_result_title = title
         self._allocation_busy_button = button
         button.set_busy(True, "계산 중…")
-        self.all_btn.setEnabled(False)
-        self.category_all_btn.setEnabled(False)
-        self.priority_btn.setEnabled(False)
-        db = str(self.repo.path)
-        request_token = self.repo.state_token()
-        self._all_job = run_cancellable_worker(
-            self.pool,
-            lambda should_cancel: allocate_owned_remoldings(
-                db,
-                ordered,
-                request_token,
-                should_cancel,
-                character_level_override=self._calculation_level(),
-                character_priority_order=ordered,
-            ),
-            on_result=self._all_ready,
-            on_error=lambda error: show_error(self, "계산 실패", error),
-            on_finished=self._all_finished,
-        )
+        self._optimization_start()
+        try:
+            self._all_job = run_cancellable_progress_worker(
+                self.pool,
+                lambda progress, should_cancel: run_remolding_job(
+                    allocate_owned_remoldings, db,
+                    ordered,
+                    request_token,
+                    should_cancel=should_cancel,
+                    character_level_override=level,
+                    character_priority_order=ordered,
+                    search_mode=search_mode or "auto",
+                    on_progress=lambda event: progress(json.dumps(event, ensure_ascii=False)),
+                ),
+                on_progress=self._optimization_progress,
+                on_result=self._all_ready,
+                on_error=self._optimization_error,
+                on_finished=self._all_finished,
+            )
+        except Exception as exc:
+            self._optimization_error(str(exc))
+            self._all_finished()
 
     def _all(self) -> None:
         self._start_allocation(
@@ -1080,15 +1289,17 @@ overcap = max(0, raw level - maxLevel)</pre>
         return keys
 
     def _all_finished(self) -> None:
+        if self._all_job is not None and self._all_job.cancelled:
+            self.optimization_status.setText("계산 취소")
         self._all_job = None
         if self._allocation_busy_button is not None:
             self._allocation_busy_button.set_busy(False)
         self._allocation_busy_button = None
-        self.all_btn.setEnabled(True)
-        self.category_all_btn.setEnabled(bool(self.category_filter.currentData()))
-        self.priority_btn.setEnabled(True)
+        self._optimization_finish()
 
     def _all_ready(self, payload) -> None:
+        if not self.page_active or self._all_job is None or self._all_job.cancelled:
+            return
         request_token, worker_start, worker_end, result = payload
         if not result_is_current(
             request_token,
@@ -1096,6 +1307,7 @@ overcap = max(0, raw level - maxLevel)</pre>
             worker_end,
             self.repo.state_token(),
         ):
+            self.optimization_status.setText("계산 결과 폐기")
             if self.page_active:
                 QMessageBox.information(
                     self,
@@ -1103,14 +1315,31 @@ overcap = max(0, raw level - maxLevel)</pre>
                     "계산 중 보유 데이터가 변경되어 결과를 폐기했습니다. 다시 계산하세요.",
                 )
             return
+        self.optimization_status.setText("계산 완료")
         self._show_all(result)
 
-    def _show_all(self, result) -> None:
-        dialog = ResultDialog(self._allocation_result_title, self)
+    def _open_saved_allocation(self):
+        path, _ = QFileDialog.getOpenFileName(self, '저장한 배치 결과 열기', '', 'JSON (*.json)')
+        if path:
+            try:
+                self._show_all(read_allocation_archive(path), historical=True)
+            except Exception as exc:
+                show_error(self, '배치 결과 열기 실패', exc)
+
+    def _save_allocation(self, result):
+        path, _ = QFileDialog.getSaveFileName(self, '리몰딩 결과 저장', 'gfl2-remolding-allocation.json', 'JSON (*.json)')
+        if path:
+            try:
+                write_allocation_archive(path, result)
+            except Exception as exc:
+                show_error(self, '배치 결과 저장 실패', exc)
+
+    def _show_all(self, result, *, historical=False) -> None:
+        dialog = ResultDialog('저장된 리몰딩 결과 (과거 기록)' if historical else self._allocation_result_title, self)
         dialog.add_title(
             f"{result.get('characters', 0)}명 · "
             f"총점 {float(result.get('total_score') or 0):,.0f}",
-            f"미배치 슬롯 {result.get('missing_slots', 0)}",
+            f"미배치 슬롯 {result.get('missing_slots', 0)} · {self._solver_summary(result)}",
         )
 
         table = QTableView()
@@ -1132,11 +1361,24 @@ overcap = max(0, raw level - maxLevel)</pre>
             sort_getters=["name", "priority", "allocation", "score", "target"],
         )
         table.setModel(model)
-        configure_table_view(table)
+        configure_table_view(table, widths={0:200,1:85,2:80,3:110,4:110}, select_rows=True)
         table.doubleClicked.connect(
             lambda index: self._show_all_row(result, index)
         )
+        hint = QLabel('인형을 더블클릭하거나 선택 후 자세히 보기를 누르면 장착 리몰딩과 목표 달성 상태를 확인합니다. 저장한 결과는 과거 기록이며 현재 장비에 적용되지 않습니다.')
+        hint.setWordWrap(True)
+        dialog.host.addWidget(hint)
         dialog.host.addWidget(table)
+        actions = QHBoxLayout()
+        detail = QPushButton('자세히 보기')
+        detail.clicked.connect(lambda: self._show_all_row(result, table.currentIndex()))
+        save = QPushButton('결과 저장 (JSON)')
+        save.clicked.connect(lambda: self._save_allocation(result))
+        actions.addWidget(detail)
+        actions.addWidget(save)
+        dialog.host.addLayout(actions)
+        if prepared:
+            table.selectRow(0)
         dialog.exec()
 
     @staticmethod
@@ -1172,26 +1414,29 @@ overcap = max(0, raw level - maxLevel)</pre>
         payload = index.model().index(index.row(), 0).data(TABLE_ROW_ROLE) or {}
         row_index = payload.get("row_index")
         rows = list(result.get("rows") or [])
-        if row_index is None or int(row_index) >= len(rows):
+        if row_index is None or not 0 <= int(row_index) < len(rows):
             return
 
-        row = rows[int(row_index)]
-        factor_names = reference.remolding_rules().get("factor_names", {})
-        name = str(
-            (row.get("character") or {}).get("nameKR")
-            or row.get("character_key")
-            or "배치 결과"
-        )
-        dialog = ResultDialog(f"{name} · 리몰딩 결과", self)
-        dialog.add_title(name)
-        dialog.add_remolding_result(row, factor_names, reference.remolding_options())
-        dialog.add_stats_comparison(
-            phenomenon_status=row.get("phenomenon_status"),
-            aggregate_levels=row.get("aggregate_levels"),
-            target_status=row.get("target_status"),
-            factor_names=factor_names,
-        )
-        dialog.exec()
+        try:
+            row = rows[int(row_index)]
+            factor_names = reference.remolding_rules().get("factor_names", {})
+            name = str(
+                (row.get("character") or {}).get("nameKR")
+                or row.get("character_key")
+                or "배치 결과"
+            )
+            dialog = ResultDialog(f"{name} · 리몰딩 결과", self)
+            dialog.add_title(name)
+            dialog.add_remolding_result(row, factor_names, reference.remolding_options())
+            dialog.add_stats_comparison(
+                phenomenon_status=row.get("phenomenon_status"),
+                aggregate_levels=row.get("aggregate_levels"),
+                target_status=row.get("target_status"),
+                factor_names=factor_names,
+            )
+            dialog.exec()
+        except Exception as exc:
+            show_error(self, "리몰딩 상세 결과 열기 실패", exc)
 
     def _edit_targets(self) -> None:
         if not self._selected_key:
@@ -1305,6 +1550,8 @@ overcap = max(0, raw level - maxLevel)</pre>
         QMessageBox.information(self, "일괄 설정 완료", f"인형 {applied:,}명에 설정을 적용했습니다.{suffix}")
 
     def _subset(self) -> None:
+        if self._optimization_active():
+            return
         entries = self._prepare_entries()
         SubsetAllocationDialog(
             self.repo,
@@ -1390,7 +1637,5 @@ overcap = max(0, raw level - maxLevel)</pre>
             self._invalidate_after_settings_change()
 
     def _invalidate_after_settings_change(self) -> None:
-        self._svc_token = None
-        self._refresh_token = None
-        self._detail_render_token = None
+        self.invalidate_cache()
         self.refresh()

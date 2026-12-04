@@ -30,3 +30,30 @@ def result_is_current(
         _token(worker_start) == _token(worker_end)
         and _token(request_token) == _token(current_request_connection_token)
     )
+
+
+def assignment_revision(repo):
+    """GUI connection revision plus all file-backed optimization inputs."""
+    from ...services.integrated_formation_revision import formation_file_token
+    before = repo.state_token()
+    files = formation_file_token(repo.path)
+    if repo.state_token() != before:
+        raise ValueError('계산 기준을 확인하는 동안 계정이 변경되었습니다.')
+    return before, files
+
+
+def assignment_revision_current(repo, expected):
+    return assignment_revision(repo) == expected
+
+
+def assignment_progress_counts(text):
+    """Only bounded work units, not branch-and-bound node budgets, are percentable."""
+    # A prefix such as '1/2 · ' identifies a stage, not its progress.
+    label, _, tail = str(text).rpartition(' ')
+    if not any(name in label for name in ('후보 평가', '후보 준비', '전수탐색', '현상 미달 복수 교체 탐색')):
+        return None
+    counts = tail.split('/')
+    if len(counts) != 2 or not all(v.isascii() and v.isdecimal() and len(v) <= 18 for v in counts):
+        return None
+    done, total = map(int, counts)
+    return (done, total) if total > 0 and 0 <= done <= total else None

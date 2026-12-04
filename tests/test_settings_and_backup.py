@@ -289,3 +289,105 @@ def test_visual_settings_reject_invalid_color():
         assert "#RRGGBB" in str(exc)
     else:
         raise AssertionError("named colors must not bypass the portable color format")
+
+
+def test_restore_resume_after_interrupted_directory_switch(tmp_path):
+    import pytest
+    from gfl2tool.services import data_backup as svc
+
+    for step in ('old_moved', 'new_moved', 'committed'):
+        root = tmp_path / step
+        data = root / 'data'
+        with Repository(data / 'gfl2.db') as repo:
+            repo.set_meta('sample', 'backup')
+        archive = root / 'backup.zip'
+        create_data_backup(data / 'gfl2.db', archive, settings_payload={'theme': 'forest'})
+        with Repository(data / 'gfl2.db') as repo:
+            repo.set_meta('sample', 'current')
+        prepare_data_restore(data / 'gfl2.db', archive)
+        info = pending_restore_info(data)
+        marker = Path(info.pop('marker'))
+        stage = Path(info['staging_root'])
+        old = root / (svc.ROLLBACK_PREFIX + stage.name[len(svc.STAGING_PREFIX):])
+        info['phase'] = 'applying' if step != 'committed' else 'committed'
+        info['had_current'] = True
+        svc.atomic_write_json(marker, info)
+        data.rename(old)
+        if step != 'old_moved':
+            (stage / 'data').rename(data)
+        if step == 'committed':
+            import shutil
+            shutil.rmtree(stage)
+        with pytest.raises(BackupFormatError):
+            cancel_pending_restore(data)
+        with pytest.raises(BackupFormatError):
+            prepare_data_restore(data / 'gfl2.db', archive)
+        received = []
+        if step == 'new_moved':
+            def fail(_):
+                raise OSError('settings write failed')
+            with pytest.raises(OSError):
+                apply_pending_restore(data, apply_settings=fail)
+            assert pending_restore_info(data)['phase'] == 'committed'
+            assert old.is_dir()
+        apply_pending_restore(data, apply_settings=received.append)
+        assert received == [{'theme': 'forest'}]
+        assert not old.exists() and not stage.exists()
+        assert pending_restore_info(data) is None
+        with Repository(data / 'gfl2.db') as repo:
+            assert repo.get_meta('sample') == 'backup'
+
+
+def test_full_backup_without_database_preserves_previous_archive(tmp_path):
+    import pytest
+
+    db = tmp_path / 'data' / 'gfl2.db'
+    db.parent.mkdir()
+    archive = tmp_path / 'existing.zip'
+    archive.write_bytes(b'previous backup')
+    with pytest.raises(BackupFormatError, match='데이터베이스'):
+        create_data_backup(db, archive)
+    assert archive.read_bytes() == b'previous backup'
+    assert not db.exists()
+    assert not list(tmp_path.glob('*.tmp'))
+
+
+def test_full_restore_without_database_preserves_current_account(tmp_path):
+    import pytest
+
+    db = tmp_path / 'data' / 'gfl2.db'
+    with Repository(db) as repo:
+        repo.set_meta('sample', 'current')
+    archive = tmp_path / 'incomplete.zip'
+    with zipfile.ZipFile(archive, 'w') as zf:
+        zf.writestr('backup_manifest.json', json.dumps({'schema': 1, 'application': 'GFL2 Tools'}))
+        zf.writestr('data/tactics/library.json', '{}')
+    with pytest.raises(BackupFormatError, match='데이터베이스'):
+        prepare_data_restore(db, archive)
+    assert pending_restore_info(db.parent) is None
+    assert not list(tmp_path.glob('.gfl2_restore_staging_*'))
+    with Repository(db) as repo:
+        assert repo.get_meta('sample') == 'current'
+
+
+def test_invalid_restore_marker_is_not_overwritten_or_cancelled(tmp_path):
+    import pytest
+    from gfl2tool.services.data_backup import PENDING_RESTORE_NAME
+
+    db = tmp_path / 'data' / 'gfl2.db'
+    with Repository(db):
+        pass
+    archive = tmp_path / 'valid.zip'
+    create_data_backup(db, archive)
+    marker = tmp_path / PENDING_RESTORE_NAME
+    for invalid in (b'\xff\xfe', b'not json', b'{"schema":2}', b'{"schema":1,"phase":"unknown"}'):
+        marker.write_bytes(invalid)
+        assert pending_restore_info(db.parent) is not None
+        with pytest.raises(BackupFormatError):
+            prepare_data_restore(db, archive)
+        with pytest.raises(BackupFormatError):
+            cancel_pending_restore(db.parent)
+        with pytest.raises(BackupFormatError):
+            apply_pending_restore(db.parent)
+        assert marker.read_bytes() == invalid
+        assert not list(tmp_path.glob('.gfl2_restore_staging_*'))

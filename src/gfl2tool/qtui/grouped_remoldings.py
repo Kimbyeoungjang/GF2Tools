@@ -7,6 +7,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
 
+from ..services.inventory_presentation import remolding_search_text
 from . import theme
 from .widgets import configure_tree_widget
 
@@ -34,6 +35,7 @@ class RemoldingGroupedView(QWidget):
         self._query = ""
         self._main_option = ""
         self._factor = ""
+        self._developer = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -61,17 +63,18 @@ class RemoldingGroupedView(QWidget):
         query: str = "",
         main_option: str = "",
         factor: str = "",
+        developer: bool = False,
     ) -> None:
-        state = (query.casefold().strip(), str(main_option or ""), str(factor or ""))
-        if state == (self._query, self._main_option, self._factor):
+        state = (query.casefold().strip(), str(main_option or ""), str(factor or ""), bool(developer))
+        if state == (self._query, self._main_option, self._factor, self._developer):
             return
-        self._query, self._main_option, self._factor = state
+        self._query, self._main_option, self._factor, self._developer = state
         self._rebuild()
 
     def _filtered_rows(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for row in self._rows:
-            if self._query and self._query not in str(row.get("search_text") or "").casefold():
+            if self._query and self._query not in remolding_search_text(row, developer=self._developer):
                 continue
             if self._main_option and str(row.get("main_option_key") or "") != self._main_option:
                 continue
@@ -88,6 +91,9 @@ class RemoldingGroupedView(QWidget):
         self.rowSelected.emit(dict(payload) if isinstance(payload, dict) else {})
 
     def _rebuild(self) -> None:
+        selected = self.tree.currentItem()
+        payload = selected.data(0, Qt.ItemDataRole.UserRole) if selected else None
+        selected_uid = str(payload.get("uid") or "") if isinstance(payload, dict) else ""
         self.tree.setUpdatesEnabled(False)
         try:
             self.tree.clear()
@@ -111,6 +117,7 @@ class RemoldingGroupedView(QWidget):
                 return
 
             first_child: QTreeWidgetItem | None = None
+            selected_child: QTreeWidgetItem | None = None
             for key in keys:
                 rows = groups[key]
                 label = self.main_option_names.get(key, "주옵션 미확인")
@@ -127,6 +134,7 @@ class RemoldingGroupedView(QWidget):
                 for row in sorted(
                     rows,
                     key=lambda item: (
+                        -int(item.get("main_option_level") or 0),
                         str(item.get("class_label") or ""),
                         str(item.get("attributes") or ""),
                         str(item.get("uid") or ""),
@@ -143,13 +151,17 @@ class RemoldingGroupedView(QWidget):
                     child.setToolTip(2, str(row.get("attributes") or "—"))
                     child.setData(0, Qt.ItemDataRole.UserRole, dict(row))
                     group.addChild(child)
+                    if selected_uid and str(row.get("uid") or "") == selected_uid:
+                        selected_child = child
                     if first_child is None:
                         first_child = child
                 group.setExpanded(True)
 
             # Make the first physical row immediately visible/selected. This
             # avoids the old impression that only "공격 강화 56개" existed.
-            if first_child is not None:
+            if selected_child is not None:
+                self.tree.setCurrentItem(selected_child)
+            elif first_child is not None:
                 self.tree.setCurrentItem(first_child)
         finally:
             self.tree.setUpdatesEnabled(True)

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 from ...services.doll_skill_cycles import DollSkillCycleStore, MAX_TURNS
 from ...services.formation_share import decode_skill_cycle_share, encode_skill_cycle_share
 from .share_code import prompt_share_code
+from .apc_analyzer import APCAnalyzerDialog
 from ..widgets import configure_table_view, dialog_layout, page_title
 
 
@@ -44,9 +45,7 @@ class DollSkillCycleDialog(QDialog):
         self._sync_to = sync_to
 
         self.setWindowTitle(f"{self.doll_name} · 스킬 사이클")
-        self.resize(1040, 760)
-        self.setMinimumSize(760, 560)
-        root = dialog_layout(self)
+        root = dialog_layout(self, preferred=(1040, 760), minimum=(760, 560))
         root.addWidget(page_title(f"{self.doll_name} · T1~Tn 스킬 사이클"))
 
         intro = QLabel(
@@ -80,6 +79,9 @@ class DollSkillCycleDialog(QDialog):
         edit_row.addWidget(remove)
         share_copy = QPushButton("공유 코드 복사")
         share_import = QPushButton("공유 코드 불러오기")
+        apc_analyze = QPushButton("APC 분석")
+        apc_analyze.setToolTip("게임 APC 코드를 읽기 전용으로 해독하고 현재 T1~Tn과 비교합니다. 불러오거나 덮어쓰지 않습니다.")
+        apc_analyze.clicked.connect(self._open_apc_analyzer)
         share_copy.setToolTip("현재 표의 스킬 사이클만 GFL2T:// 공유 코드로 복사합니다.")
         share_import.setToolTip("받은 스킬 사이클 공유 코드에서 이 인형의 사이클을 불러옵니다.")
         share_copy.clicked.connect(self._copy_share_code)
@@ -87,22 +89,23 @@ class DollSkillCycleDialog(QDialog):
         edit_row.addStretch(1)
         edit_row.addWidget(share_copy)
         edit_row.addWidget(share_import)
+        edit_row.addWidget(apc_analyze)
         edit_row.addWidget(clear)
         root.addLayout(edit_row)
 
         if sync_from is not None or sync_to is not None:
             sync_row = QHBoxLayout()
-            sync_hint = QLabel("필요할 때만 다른 사이클과 값을 복사합니다. 두 설정은 기본적으로 서로 독립적입니다.")
-            sync_hint.setObjectName("Muted")
-            sync_row.addWidget(sync_hint, 1)
             if sync_from is not None:
                 button = QPushButton(sync_from_label or "다른 사이클 불러오기")
+                button.setToolTip("다른 사이클을 현재 편집기에 복사")
                 button.clicked.connect(self._sync_from_actions)
                 sync_row.addWidget(button)
             if sync_to is not None:
                 button = QPushButton(sync_to_label or "다른 사이클에 저장")
+                button.setToolTip("현재 사이클을 다른 설정에 복사")
                 button.clicked.connect(self._sync_to_actions)
                 sync_row.addWidget(button)
+            sync_row.addStretch(1)
             root.addLayout(sync_row)
 
         footer = QHBoxLayout()
@@ -223,6 +226,9 @@ class DollSkillCycleDialog(QDialog):
         if result is False:
             return
         QMessageBox.information(self, "스킬 사이클 동기화", "현재 사이클을 선택한 대상에 복사했습니다.")
+
+    def _open_apc_analyzer(self) -> None:
+        APCAnalyzerDialog(doll_id=self.doll_id, local_actions=self._actions, parent=self).exec()
 
     def _copy_share_code(self) -> None:
         try:

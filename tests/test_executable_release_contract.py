@@ -20,7 +20,7 @@ def test_build_release_targets_executable_builder_not_source_packager():
     batch = (ROOT / "build_release.bat").read_text(encoding="utf-8")
     assert "tools\\build_executable.py" in batch
     assert "tools\\package_release.py" not in batch
-    assert "GF2Tools.exe" in batch
+    assert "--build-summary" in batch
     assert ".gfl2_build" in batch
 
 
@@ -59,3 +59,15 @@ def test_build_optional_dependencies_do_not_require_pytest():
     build = project["optional-dependencies"]["build"]
     assert any(item.startswith("pyinstaller") for item in build)
     assert not any(item.startswith("pytest") for item in build)
+
+
+def test_build_wrapper_reports_only_current_version_artifacts():
+    # Avoid nested cmd.exe quoting entirely; Python resolves canonical paths.
+    batch = (ROOT / 'build_release.bat').read_text(encoding='utf-8')
+    assert 'GF2Tools-v*-win64.zip' not in batch
+    assert 'for /f' not in batch.lower()
+    assert 'tools\\verify_release_artifacts.py --output release --build-summary' in batch
+    assert 'if errorlevel 1 goto :fail\necho [GFL2 Tools] Release build complete.' in batch
+    verifier = (ROOT / 'tools/verify_release_artifacts.py').read_text(encoding='utf-8')
+    assert 'version = package_release.package_version()' in verifier
+    assert "f'GF2Tools-v{version}-win64'" in verifier

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QIcon
+from ..images import shared_portrait_loader
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -45,8 +47,6 @@ class RemoldingAllocationPriorityDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(520, 620)
-        self.setMinimumSize(440, 480)
 
         self._entries = {
             str(entry.get("character_key") or ""): dict(entry)
@@ -56,7 +56,7 @@ class RemoldingAllocationPriorityDialog(QDialog):
         self._default_order = self._normalized(reset_order if reset_order is not None else self._entries)
         self._initial_order = self._normalized(initial_order)
 
-        root = dialog_layout(self)
+        root = dialog_layout(self, preferred=(520, 620), minimum=(440, 480))
         root.addWidget(
             page_title(
                 title,
@@ -71,7 +71,11 @@ class RemoldingAllocationPriorityDialog(QDialog):
         self.hint.setWordWrap(True)
         root.addWidget(self.hint)
 
+        self.portraits = shared_portrait_loader(self)
         self.list = QListWidget()
+        self.list.setIconSize(QSize(48, 48))
+        self.list.setUniformItemSizes(True)
+        self.portraits.imageReady.connect(self._portrait_ready)
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.list.setDefaultDropAction(Qt.DropAction.MoveAction)
@@ -122,10 +126,23 @@ class RemoldingAllocationPriorityDialog(QDialog):
             item.setData(KEY_ROLE, key)
             item.setData(NAME_ROLE, name)
             item.setToolTip(subtitle)
+            item.setSizeHint(QSize(0, 56))
             self.list.addItem(item)
+            path = entry.get('portrait_path')
+            pix = self.portraits.pixmap(path, self.list.iconSize()) if path else None
+            if pix is not None:
+                item.setIcon(QIcon(pix))
         if self.list.count():
             self.list.setCurrentRow(0)
         self._renumber()
+
+    def _portrait_ready(self, path, _image):
+        for row in range(self.list.count()):
+            item = self.list.item(row)
+            if str(self._entries.get(item.data(KEY_ROLE), {}).get('portrait_path') or '') == path:
+                pix = self.portraits.pixmap(path, self.list.iconSize())
+                if pix is not None:
+                    item.setIcon(QIcon(pix))
 
     def _renumber(self) -> None:
         for row in range(self.list.count()):

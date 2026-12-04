@@ -15,7 +15,7 @@ DEFAULT_OVERLAY_MIN_FONT_PT = 10
 def normalize_overlay_min_font_pt(value: object) -> int:
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         parsed = DEFAULT_OVERLAY_MIN_FONT_PT
     return max(OVERLAY_MIN_FONT_PT, min(OVERLAY_MAX_FONT_PT, parsed))
 
@@ -171,7 +171,7 @@ def windows_hotkey_keys(sequence: str) -> tuple[int, ...]:
         raise ValueError("전역 단축키에는 Ctrl, Alt 또는 Shift 조합이 필요합니다.")
 
     primary = _WINDOWS_KEY_NAMES.get(primary_name)
-    if primary is None and len(primary_name) == 1 and primary_name.isalnum():
+    if primary is None and len(primary_name) == 1 and primary_name.isascii() and primary_name.isalnum():
         primary = ord(primary_name.upper())
     if primary is None and primary_name.startswith("F") and primary_name[1:].isdigit():
         number = int(primary_name[1:])

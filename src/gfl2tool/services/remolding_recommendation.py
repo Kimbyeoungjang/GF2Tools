@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from copy import deepcopy
 from collections.abc import Callable
@@ -8,6 +9,10 @@ from typing import Any, Iterable
 
 from .. import reference
 from ..repository import Repository, utc_now
+from .phenomenon_reference import character_phenomena
+from .remolding_character_fallback import (
+    extend_with_uncatalogued_characters, provisional_key_redirects,
+)
 
 
 PHENOMENON_LEVEL_CHECKPOINTS = (0, 10, 20, 30, 45, 60)
@@ -34,7 +39,26 @@ class RemoldingRecommendationService:
         self.repo = repo
         self.rules = reference.remolding_rules()
         self.options = reference.remolding_options()
-        self.base_characters = reference.remolding_characters()
+        # The duty catalog is updated independently of handwritten remolding
+        # rules. Keep newly released Dolls selectable even before a new rule is
+        # published. Unconfirmed elements/stage requirements stay unknown.
+        owned_rows = (
+            [dict(row) for row in repo.con.execute("SELECT doll_id,name FROM dolls")]
+            if repo is not None else []
+        )
+        exact_characters = reference.remolding_characters()
+        program_catalog = reference.program_dolls()
+        if repo is not None:
+            self._migrate_provisional_profiles(
+                provisional_key_redirects(exact_characters, program_catalog)
+            )
+        self.base_characters = extend_with_uncatalogued_characters(
+            exact_characters, program_catalog, owned_rows,
+            known_elements=self.rules.get("element_names", {}),
+        )
+        self._static_phenomena = character_phenomena(
+            reference.account_reference(), self.base_characters, program_catalog
+        )
         self.characters = deepcopy(self.base_characters)
         self._cache_token: tuple[int, int] | None = None
         self._recommendation_cache: dict[tuple[str, str | None, bool], list[dict[str, Any]]] = {}
@@ -48,6 +72,51 @@ class RemoldingRecommendationService:
         self._target_profile_cache: dict[tuple[str, bool], dict[str, dict[str, int]]] = {}
         self._phenomenon_requirements_cache: dict[str, dict[str, dict[str, int]]] = {}
         self._load_character_profiles()
+
+    def _migrate_provisional_profiles(self, redirects: dict[str, str]) -> None:
+        """Preserve edits when a temporary Doll gains a published exact rule.
+
+        Move user character/target/option settings to the published key only
+        when there is no value at that key already. Existing exact-key edits
+        win on conflict. Patterns also keep pointing to the same playable Doll.
+        """
+        if self.repo is None or not redirects:
+            return
+        old_keys = {
+            str(row[0])
+            for table in (
+                "remolding_character_profiles", "remolding_target_profiles",
+                "remolding_option_overrides", "remolding_patterns",
+            )
+            for row in self.repo.con.execute(
+                f"SELECT DISTINCT character_key FROM {table} WHERE character_key LIKE 'doll_%'"
+            )
+        }
+        to_move = {key: redirects[key] for key in old_keys if key in redirects}
+        if not to_move:
+            return
+        cols = {
+            "remolding_character_profiles":
+                ("display_name", "is_dummy", "doll_type", "element_type", "slot_counts_json", "tags_json", "level_override", "updated_at"),
+            "remolding_target_profiles": ("targets_json", "explicit_empty", "updated_at"),
+            "remolding_option_overrides": ("option_key", "score_adjustment", "state", "note", "updated_at"),
+        }
+        with self.repo.transaction():
+            for old_key, new_key in to_move.items():
+                for table, remaining_columns in cols.items():
+                    fields = ",".join(remaining_columns)
+                    self.repo.con.execute(
+                        f"INSERT OR IGNORE INTO {table} (character_key,{fields}) "
+                        f"SELECT ?,{fields} FROM {table} WHERE character_key=?",
+                        (new_key, old_key),
+                    )
+                    self.repo.con.execute(
+                        f"DELETE FROM {table} WHERE character_key=?", (old_key,)
+                    )
+                self.repo.con.execute(
+                    "UPDATE remolding_patterns SET character_key=? WHERE character_key=?",
+                    (new_key, old_key),
+                )
 
     def _repo_state_token(self) -> tuple[int, int]:
         return self.repo.state_token() if self.repo is not None else (0, 0)
@@ -110,6 +179,8 @@ class RemoldingRecommendationService:
                 }
             else:
                 continue
+            if char.get("profileSource") and not int(row["is_dummy"] or 0):
+                char["profileSource"] = "user_configured"
             if slot_counts:
                 primary = str(char.get("dollType") or "")
                 slot_total = sum(int(slot_counts.get(factor, 0)) for factor in ("sentinel", "vanguard", "bulwark", "support"))
@@ -161,7 +232,7 @@ class RemoldingRecommendationService:
         current = base or {}
         name = str(display_name or current.get("nameKR") or "더미 캐릭터").strip() or "더미 캐릭터"
         role = str(doll_type or current.get("dollType") or next((f for f,v in counts.items() if v), "sentinel"))
-        element = str(element_type or current.get("elementType") or "physical")
+        element = str(element_type if element_type is not None else current.get("elementType") or "")
         tag_values = [str(x) for x in (tags if tags is not None else current.get("tags", [])) if str(x)]
         if level_override is None:
             normalized_level = 60 if dummy else None
@@ -252,37 +323,59 @@ class RemoldingRecommendationService:
                     saved = {}
                 grades = saved.get("grades", {}) if isinstance(saved, dict) else {}
                 mult = saved.get("multipliers", {}) if isinstance(saved, dict) else {}
-                for key in config["grades"]:
-                    if key in grades:
-                        try:
-                            config["grades"][key] = int(grades[key])
-                        except (TypeError, ValueError):
-                            pass
-                for key in config["multipliers"]:
-                    if key in mult:
-                        try:
-                            config["multipliers"][key] = float(mult[key])
-                        except (TypeError, ValueError):
-                            pass
+                if isinstance(grades, dict):
+                    for key in config["grades"]:
+                        if key in grades:
+                            try:
+                                value = int(grades[key])
+                                if -10000 <= value <= 10000:
+                                    config["grades"][key] = value
+                            except (TypeError, ValueError, OverflowError):
+                                pass
+                if isinstance(mult, dict):
+                    for key in config["multipliers"]:
+                        if key in mult:
+                            try:
+                                value = float(mult[key])
+                                if math.isfinite(value) and -10 <= value <= 10:
+                                    config["multipliers"][key] = value
+                            except (TypeError, ValueError, OverflowError):
+                                pass
         self._score_config_cache = deepcopy(config)
         return config
 
     def save_score_config(self, config: dict[str, Any]) -> dict[str, Any]:
         if self.repo is None:
             raise RuntimeError("repository is required")
+        if not isinstance(config, dict):
+            raise ValueError("리몰딩 점수 설정이 올바르지 않습니다.")
+        grades = config.get("grades", {})
+        mult = config.get("multipliers", {})
+        if not isinstance(grades, dict) or not isinstance(mult, dict):
+            raise ValueError("리몰딩 점수 설정이 올바르지 않습니다.")
         normalized = self.default_score_config()
         for rank in normalized["grades"]:
-            normalized["grades"][rank] = int(config.get("grades", {}).get(rank, normalized["grades"][rank]))
+            try:
+                value = int(grades.get(rank, normalized["grades"][rank]))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"등급 점수가 올바르지 않습니다: {rank}") from exc
+            if value < -10000 or value > 10000:
+                raise ValueError(f"등급 점수는 -10000~10000 범위에서 입력하세요: {rank}")
+            normalized["grades"][rank] = value
         for key in normalized["multipliers"]:
-            value = float(config.get("multipliers", {}).get(key, normalized["multipliers"][key]))
-            if value < -10 or value > 10:
-                raise ValueError(f"배수는 -10~10 범위에서 입력하세요: {key}")
+            try:
+                value = float(mult.get(key, normalized["multipliers"][key]))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"배수가 올바르지 않습니다: {key}") from exc
+            if not math.isfinite(value) or value < -10 or value > 10:
+                raise ValueError(f"배수는 유한한 -10~10 범위에서 입력하세요: {key}")
             normalized["multipliers"][key] = value
         self.repo.con.execute(
             "INSERT OR REPLACE INTO remolding_score_settings(id,config_json,updated_at) VALUES(1,?,?)",
-            (json.dumps(normalized, ensure_ascii=False), utc_now()),
+            (json.dumps(normalized, ensure_ascii=False, allow_nan=False), utc_now()),
         )
         self.repo.con.commit()
+        self._score_config_cache = None
         return normalized
 
     def reset_score_config(self) -> dict[str, Any]:
@@ -397,6 +490,8 @@ class RemoldingRecommendationService:
         Every colored card corresponds to one physical remolding and lists the
         rolled +1/+2/+3 option contributions on that piece. Missing assignments
         remain visible as placeholders in the character's required family order.
+        Only unique pieces in required family slots count as assigned; surplus
+        and incompatible pieces remain visible separately.
         """
         character = self.get_character(character_key)
         factor_names = self.rules.get("factor_names", {})
@@ -420,6 +515,7 @@ class RemoldingRecommendationService:
 
         factor_order = {row["factor"]: index for index, row in enumerate(required_rows)}
         normalized: list[dict[str, Any]] = []
+        seen_uids: set[str] = set()
         for source_index, raw_piece in enumerate(pieces or []):
             piece = dict(raw_piece)
             slots = [dict(slot) for slot in list(piece.get("slots") or [])]
@@ -450,8 +546,13 @@ class RemoldingRecommendationService:
                 })
             primary_factor = primary_factor or inferred_major or inferred_any
             stats.sort(key=lambda row: (not bool(row["is_major"]), int(row["slot_index"])))
+            uid = str(piece.get("uid") or "")
+            duplicate = bool(uid and uid in seen_uids)
+            if uid:
+                seen_uids.add(uid)
             normalized.append({
-                "uid": str(piece.get("uid") or ""),
+                "uid": uid,
+                "duplicate": duplicate,
                 "factor": primary_factor,
                 "label": str(factor_names.get(primary_factor, primary_factor or "분류 미확인")),
                 "stats": stats,
@@ -465,7 +566,7 @@ class RemoldingRecommendationService:
         extras: list[dict[str, Any]] = []
         for row in normalized:
             factor = str(row.get("factor") or "")
-            if factor in factor_order:
+            if factor in factor_order and not row["duplicate"]:
                 buckets.setdefault(factor, []).append(row)
             else:
                 extras.append(row)
@@ -479,6 +580,7 @@ class RemoldingRecommendationService:
 
         display_groups: list[dict[str, Any]] = []
         assigned = 0
+        extra_count = 0
         for required in required_rows:
             factor = str(required["factor"])
             wanted = int(required["count"])
@@ -504,8 +606,9 @@ class RemoldingRecommendationService:
             for index, piece in enumerate(rows[wanted:], wanted + 1):
                 extra = dict(piece)
                 extra["display_index"] = index
+                extra["extra"] = True
                 visible.append(extra)
-                assigned += 1
+                extra_count += 1
             display_groups.append({
                 "factor": factor,
                 "label": str(factor_names.get(factor, factor)),
@@ -517,29 +620,29 @@ class RemoldingRecommendationService:
             extras.sort(key=lambda row: (str(row.get("label") or ""), int(row.get("source_index") or 0)))
             for index, piece in enumerate(extras, 1):
                 piece["display_index"] = index
+                piece["extra"] = True
             display_groups.append({
                 "factor": "",
                 "label": "기타",
                 "required_count": 0,
                 "pieces": extras,
             })
-            assigned += len(extras)
+            extra_count += len(extras)
 
         required_total = sum(int(row["count"]) for row in required_rows)
         return {
             "groups": display_groups,
             "required": required_total,
             "assigned": assigned,
-            "missing": max(0, required_total - assigned),
+            "missing": required_total - assigned,
+            "extra": extra_count,
         }
 
     def phenomenon_requirements(self, character_key: str) -> dict[str, dict[str, int]]:
         """Return exact per-character phenomenon-image factor thresholds.
 
-        The bundled source contains character-specific overrides extracted from
-        the supplied gfl2-remold planner snapshot.  Older generic imagoform
-        families remain a fallback for future characters whose exact table has
-        not yet been added.
+        A complete version-matched statically linked game table takes priority.
+        Otherwise preserve the original character-specific and generic rules.
         """
         self._ensure_cache_fresh()
         cache_key = str(character_key)
@@ -547,6 +650,11 @@ class RemoldingRecommendationService:
         if cached is not None:
             return {stage: dict(req) for stage, req in cached.items()}
         char = self.get_character(cache_key)
+        static = self._static_phenomena.get(cache_key)
+        if static:
+            out = {stage: dict(row["requirements"]) for stage, row in static.items()}
+            self._phenomenon_requirements_cache[cache_key] = out
+            return {stage: dict(req) for stage, req in out.items()}
         explicit = char.get("phenomenonStages")
         if isinstance(explicit, dict) and explicit:
             out: dict[str, dict[str, int]] = {}
@@ -558,7 +666,7 @@ class RemoldingRecommendationService:
                 self._phenomenon_requirements_cache[cache_key] = {stage: dict(req) for stage, req in out.items()}
                 return out
         imago = char.get("imagoform")
-        if not imago and char.get("slotDistribution"):
+        if not imago and char.get("slotDistribution") and not char.get("profileSource"):
             wanted = [int(x.get("count") or 0) for x in char.get("slotDistribution", [])]
             for candidate in reference.remolding_imagoforms().values():
                 if [int(x) for x in candidate.get("slotCounts", [])] == wanted:
@@ -577,6 +685,15 @@ class RemoldingRecommendationService:
             }
         self._phenomenon_requirements_cache[cache_key] = {stage: dict(req) for stage, req in out.items()}
         return out
+
+    def phenomenon_source(self, character_key: str) -> str:
+        return "game_table" if character_key in self._static_phenomena else "legacy"
+
+    def phenomenon_level_requirements(self, character_key: str) -> dict[str, int]:
+        static = self._static_phenomena.get(character_key)
+        if static:
+            return {stage: row["min_level"] for stage, row in static.items()}
+        return {str(k): int(v) for k, v in self.rules.get("phenomenon_level_requirements", {}).items()}
 
     def aggregate_factor_levels(self, pieces: list[dict[str, Any]] | list[str]) -> dict[str, int]:
         """Sum phenomenon-factor levels from every rolled option on six pieces."""
@@ -606,7 +723,7 @@ class RemoldingRecommendationService:
         return totals
 
 
-    def phenomenon_stage_for_level(self, character_level: int) -> str:
+    def phenomenon_stage_for_level(self, character_level: int, character_key: str | None = None) -> str:
         """Return the phenomenon stage corresponding to the planner level checkpoints."""
         level = max(0, min(60, int(character_level or 0)))
         stage_order = list(
@@ -619,6 +736,9 @@ class RemoldingRecommendationService:
             str(key): int(value)
             for key, value in self.rules.get("phenomenon_level_requirements", {}).items()
         }
+        if character_key in self._static_phenomena:
+            requirements = self.phenomenon_level_requirements(character_key)
+            stage_order = list(requirements)
         selected = stage_order[0] if stage_order else "배아"
         for stage in stage_order:
             if level >= int(requirements.get(stage, 0)):
@@ -635,7 +755,10 @@ class RemoldingRecommendationService:
         factor_levels = self.aggregate_factor_levels(pieces)
         requirements = self.phenomenon_requirements(character_key)
         stage_order = list(self.rules.get("phenomenon_stage_order", ["배아", "떡잎", "꽃눈", "꽃봉오리", "꽃망울", "꽃"]))
-        level_requirements = {str(k): int(v) for k, v in self.rules.get("phenomenon_level_requirements", {"꽃": 60}).items()}
+        static = self._static_phenomena.get(character_key, {})
+        if static:
+            stage_order = list(static)
+        level_requirements = self.phenomenon_level_requirements(character_key) or {"꽃": 60}
         stages: list[dict[str, Any]] = []
         highest_active = None
         highest_index = -1
@@ -652,15 +775,24 @@ class RemoldingRecommendationService:
             stages.append({
                 "stage": stage, "requirements": req, "missing": missing, "factor_met": factor_met,
                 "min_level": min_level, "level_met": level_met, "active": active, "index": idx,
+                **({"phenomenon_id": static[stage]["phenomenon_id"],
+                    "description_ko": static[stage]["description_ko"]} if stage in static else {}),
             })
-        desired_stage = self.phenomenon_stage_for_level(level)
+        desired_stage = self.phenomenon_stage_for_level(level, character_key)
         desired = next((x for x in stages if x["stage"] == desired_stage), None)
         flower = next((x for x in stages if x["stage"] == "꽃"), None)
-        return {
+        # No stage table is a missing fact, not proof of failing the gate.
+        # The UI must say "미확인" rather than "미달" for provisional Dolls.
+        requirements_known = bool(requirements.get(desired_stage))
+        result = {
             "character_key": character_key, "character_level": level, "factor_levels": factor_levels,
             "stages": stages, "highest_active": highest_active, "highest_index": highest_index,
             "desired_stage": desired_stage, "desired": desired, "flower": flower,
+            **({"requirements_source": "game_table", "scenario_only": True} if static else {}),
         }
+        if not requirements_known:
+            result["requirements_known"] = False
+        return result
 
     @staticmethod
     def _component(source: str, base_score: int | float, multiplier: float, *, rank: str | None = None) -> dict[str, Any]:
@@ -711,7 +843,10 @@ class RemoldingRecommendationService:
         eligible = (not bool(option.get("isMajor"))) or option["factorType"] in character["slotTypes"]
         reason = "" if eligible else "이 캐릭터가 장착할 수 없는 주옵션 계열"
         option_element = option.get("elementType")
-        if eligible and option_element and option_element != character["elementType"]:
+        if eligible and option_element and not character.get("elementType"):
+            eligible = False
+            reason = "캐릭터 속성 미확인 · 속성별 옵션은 설정 후 평가 가능"
+        elif eligible and option_element and option_element != character["elementType"]:
             eligible = False
             reason = "캐릭터 속성과 옵션 속성이 일치하지 않음"
         if eligible and override["state"] == "exclude":
@@ -787,7 +922,9 @@ class RemoldingRecommendationService:
 
     def score_remolding_pieces(
         self, character_key: str, pieces: list[dict[str, Any]], *, sort_results: bool = True,
+        include_details: bool = True,
         should_cancel: Callable[[], bool] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> list[dict[str, Any]]:
         """Score already-decoded remolding pieces without re-reading SQLite.
 
@@ -795,6 +932,8 @@ class RemoldingRecommendationService:
         former path reparsed every ``slots_json`` row once per character.  This
         helper keeps scoring semantics identical while letting callers decode the
         physical inventory once and reuse it across all character evaluations.
+        With ``include_details=False`` only UID, total score and eligible count
+        are returned; slot explanations are omitted without changing scoring.
         """
         index = reference.remolding_code_index()
         character = self.get_character(character_key)
@@ -807,6 +946,8 @@ class RemoldingRecommendationService:
         option_scores: dict[str, dict[str, Any]] = {}
         out: list[dict[str, Any]] = []
         for piece_index, source in enumerate(pieces):
+            if on_progress and piece_index % 64 == 0:
+                on_progress(piece_index, len(pieces))
             if should_cancel is not None and piece_index % 16 == 0 and should_cancel():
                 break
             row = dict(source)
@@ -824,7 +965,8 @@ class RemoldingRecommendationService:
                 slot = dict(slot)
                 option_key = slot.get("option_key") or index.get(str(slot.get("code", "")).lower(), {}).get("option_key")
                 if not option_key or str(option_key) not in self.options:
-                    slot_results.append({**slot, "score": 0, "eligible": False, "reason": "미확인 코드"})
+                    if include_details:
+                        slot_results.append({**slot, "score": 0, "eligible": False, "reason": "미확인 코드"})
                     continue
                 option_key = str(option_key)
                 scored = option_scores.get(option_key)
@@ -834,6 +976,8 @@ class RemoldingRecommendationService:
                 visible_score = float(scored["score"]) if scored["eligible"] else 0.0
                 total += visible_score
                 eligible_count += int(scored["eligible"])
+                if not include_details:
+                    continue
                 slot_results.append({
                     **slot, "option_key": str(option_key),
                     "score": int(visible_score) if visible_score.is_integer() else round(visible_score, 2),
@@ -841,6 +985,9 @@ class RemoldingRecommendationService:
                     "components": scored.get("components", []), "override": scored.get("override", {}),
                 })
             final = int(total) if total.is_integer() else round(total, 2)
+            if not include_details:
+                out.append({"uid": str(row.get("uid") or ""), "score": final, "eligible_slots": eligible_count})
+                continue
             result = {
                 "uid": str(row.get("uid") or ""),
                 "remolding_id": int(row.get("remolding_id") or 0),
@@ -851,6 +998,8 @@ class RemoldingRecommendationService:
                 if key in row:
                     result[key] = row[key]
             out.append(result)
+        if on_progress:
+            on_progress(len(out), len(pieces))
         if sort_results:
             return sorted(out, key=lambda x: (-float(x["score"]), -x["eligible_slots"], x["uid"]))
         return out

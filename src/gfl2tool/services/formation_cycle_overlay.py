@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any, Iterable
 
 from ..atomic_io import atomic_write_json
+from ..user_json import read_user_json, versioned_maps
 
 SCHEMA_ID = "gfl2-formation-cycle-overlay-state"
 SCHEMA_VERSION = 3
@@ -76,12 +76,18 @@ class FormationCycleOverlayStateStore:
                 clean[str(plan_id)] = values
         return clean
 
+    @staticmethod
+    def _valid(raw):
+        return (versioned_maps(raw, SCHEMA_ID, (1, 2, SCHEMA_VERSION), ('plans',), ('member_orders',)) and all(isinstance(v, dict) for v in raw['plans'].values()) and all(isinstance(v, list) for v in raw.get('member_orders', {}).values()))
+
     def load(self) -> dict[str, Any]:
         if not self.path.is_file():
             return self.empty_payload()
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
+            raw = read_user_json(self.path, self._valid)
+        except ValueError:
+            return self.empty_payload()
+        if raw is None:
             return self.empty_payload()
         if not isinstance(raw, dict) or raw.get("schema_id") != SCHEMA_ID:
             return self.empty_payload()
@@ -114,6 +120,7 @@ class FormationCycleOverlayStateStore:
         }
 
     def save(self, payload: dict[str, Any]) -> Path:
+        read_user_json(self.path, self._valid)
         clean = {
             "schema_id": SCHEMA_ID,
             "schema_version": SCHEMA_VERSION,

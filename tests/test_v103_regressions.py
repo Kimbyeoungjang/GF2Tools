@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from gfl2tool import reference
 from gfl2tool.qtui.data import OwnedDollCatalog
@@ -90,14 +91,14 @@ def test_explicit_tactic_cycle_replace_overwrites_ocr_text_only():
 
 
 def test_tactic_page_does_not_auto_apply_cycle_when_roster_dialog_closes():
-    source = open("src/gfl2tool/qtui/pages/tactics.py", encoding="utf-8").read()
+    source = Path("src/gfl2tool/qtui/pages/tactics.py").read_text(encoding="utf-8")
     assert "cycle_changed = apply_skill_cycles_to_tactic(tactic)" not in source
     assert "내 인형 사이클로 교체…" in source
     assert "replace_skill_cycles_in_tactic(tactic)" in source
 
 
 def test_ocr_apply_ui_uses_grouped_queue_only():
-    source = open("src/gfl2tool/qtui/data_entry.py", encoding="utf-8").read()
+    source = Path("src/gfl2tool/qtui/data_entry.py").read_text(encoding="utf-8")
     assert "인식된 리몰딩 옵션" not in source
     assert "선택 옵션 모두 개별 추가" not in source
     assert "선택 옵션을 1개 리몰딩으로 묶기" not in source
@@ -122,21 +123,21 @@ def test_continuous_ocr_gate_keeps_transition_active_if_animation_returns_to_pre
 
 
 def test_continuous_ocr_queue_allows_equal_value_items_after_separate_transitions():
-    source = open("src/gfl2tool/qtui/data_entry.py", encoding="utf-8").read()
+    source = Path("src/gfl2tool/qtui/data_entry.py").read_text(encoding="utf-8")
     assert "Two distinct remolding pieces can" in source
     assert "same option/level combination" not in source.lower()
     assert "any(self._live_group_signature" not in source
 
 
 def test_corrected_raw_text_replaces_latest_live_candidate():
-    source = open("src/gfl2tool/qtui/data_entry.py", encoding="utf-8").read()
+    source = Path("src/gfl2tool/qtui/data_entry.py").read_text(encoding="utf-8")
     assert "self._live_groups[index] = [" in source
     assert "수정 OCR 원문 적용 · 대기열" in source
     assert "self._parse_text(sync_live_queue=False)" in source
 
 
 def test_continuous_ocr_waits_before_advertising_next_item_and_polls_fast():
-    source = open("src/gfl2tool/qtui/data_entry.py", encoding="utf-8").read()
+    source = Path("src/gfl2tool/qtui/data_entry.py").read_text(encoding="utf-8")
     assert "self._live_timer.setInterval(150)" in source
     assert "self._live_next_ready_at = time.monotonic() + 1.0" in source
     assert "다음 항목 준비 중 1.0초" in source
@@ -145,7 +146,7 @@ def test_continuous_ocr_waits_before_advertising_next_item_and_polls_fast():
 
 
 def test_continuous_ocr_uses_queue_as_the_only_option_apply_surface():
-    source = open("src/gfl2tool/qtui/data_entry.py", encoding="utf-8").read()
+    source = Path("src/gfl2tool/qtui/data_entry.py").read_text(encoding="utf-8")
     assert "인식된 리몰딩 옵션" not in source
     assert "self.option_panel" not in source
     assert "대기열 전체 반영" in source
@@ -153,8 +154,8 @@ def test_continuous_ocr_uses_queue_as_the_only_option_apply_surface():
 
 
 def test_tactic_export_preserves_layout_while_scaling_pixels_without_forced_dpi():
-    source = open("src/gfl2tool/qtui/tactic_widgets.py", encoding="utf-8").read()
-    theme_source = open("src/gfl2tool/qtui/theme.py", encoding="utf-8").read()
+    source = Path("src/gfl2tool/qtui/tactic_widgets.py").read_text(encoding="utf-8")
+    theme_source = Path("src/gfl2tool/qtui/theme.py").read_text(encoding="utf-8")
     assert "cell_panel: QSize = QSize(360, 420)" in source
     assert "export_scale: float = theme.EXPORT_SCALE" in source
     assert "painter.scale(scale, scale)" in source
@@ -169,7 +170,7 @@ def test_tactic_export_preserves_layout_while_scaling_pixels_without_forced_dpi(
 
 
 def test_one_shot_ocr_also_enters_the_same_remolding_queue():
-    source = open("src/gfl2tool/qtui/data_entry.py", encoding="utf-8").read()
+    source = Path("src/gfl2tool/qtui/data_entry.py").read_text(encoding="utf-8")
     assert 'self._append_live_group(group, suffix="단발 OCR")' in source
     assert "단발 OCR 완료 · 리몰딩 후보" in source
     assert "수정 OCR 원문 적용 · 대기열" in source

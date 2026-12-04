@@ -20,7 +20,9 @@ from ...services.data_backup import (
     prepare_data_restore,
     restore_program_data_backup,
 )
+from ...services.backup_inspection import backup_restore_route
 from ...services.data_exchange import (
+    USER_DATASET_LABELS,
     TACTIC_BACKUP_DATASETS,
     USER_BACKUP_DATASETS,
     export_user_data_bundle,
@@ -48,6 +50,7 @@ class BackupPage(DeferredRefreshPage):
     dataChanged = Signal()
     exitRequested = Signal()
     autoBackupSettingsChanged = Signal()
+    csvRestoreRequested = Signal(str)
 
     def __init__(self, repo: Repository, settings: AppSettings, parent=None):
         super().__init__(parent)
@@ -64,6 +67,7 @@ class BackupPage(DeferredRefreshPage):
             "백업 · 복원",
             "필요한 범위만 골라 백업합니다. 일반적으로 '사용자 데이터'만 주기적으로 백업하고, 업데이트 데이터까지 보관하려면 '모두'를 사용하면 됩니다.",
         )
+        root.addWidget(self._build_restore_panel())
         root.addWidget(self._build_auto_backup_panel())
         root.addWidget(self._build_all_panel())
         root.addWidget(self._build_user_panel())
@@ -72,10 +76,52 @@ class BackupPage(DeferredRefreshPage):
         root.addWidget(self._build_status_panel())
         root.addStretch(1)
 
+    def _build_restore_panel(self):
+        panel, layout = section_panel("백업 파일 복원")
+        row = QHBoxLayout()
+        self.auto_restore_btn = QPushButton("백업 ZIP 선택…")
+        self.auto_restore_btn.setObjectName("AccentButton")
+        self.auto_restore_btn.setToolTip("전체·프로그램·사용자·택틱 백업의 형식을 자동 판별합니다.")
+        self.auto_restore_btn.clicked.connect(self._restore_detected_backup)
+        row.addWidget(self.auto_restore_btn)
+        row.addStretch(1)
+        layout.addLayout(row)
+        return panel
+
+    def _restore_detected_backup(self) -> None:
+        if self._job_active:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "백업 ZIP 선택", "", "ZIP (*.zip)")
+        if not path:
+            return
+        try:
+            kind, keys = backup_restore_route(path)
+            if kind == "full":
+                self._prepare_full_restore(path=path)
+            elif kind == "program":
+                self._restore_program_data(path=path)
+            elif kind == "csv":
+                self.csvRestoreRequested.emit(path)
+            else:
+                labels = ", ".join(USER_DATASET_LABELS[key] for key in keys)
+                if QMessageBox.question(
+                    self, "백업 복원", "다음 항목을 교체합니다.\n" + labels,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                ) != QMessageBox.StandardButton.Yes:
+                    return
+                import_user_data_bundle(self.repo, path, keys=keys, replace=True)
+                self.dataChanged.emit()
+                self.status.setText("백업 복원 완료")
+                QMessageBox.information(self, "백업 복원", "복원 완료\n" + labels)
+        except Exception as exc:
+            show_error(self, "백업 복원 실패", exc)
+
     def _build_auto_backup_panel(self):
         panel, layout = section_panel(
             "자동 백업",
-            "전체 데이터를 백그라운드에서 누적 백업합니다. 최초 사용자 CSV 묶음 가져오기 후 초기 백업을 만들고, 이후 마지막 성공 백업으로부터 설정한 날짜가 지나면 프로그램 시작 시 다시 백업합니다.",
+            "전체 데이터 · 첫 CSV 가져오기 후 및 설정 주기마다 시작 시 백업",
+            visible_subtitle=True,
         )
         form = QFormLayout()
         form.setHorizontalSpacing(18)
@@ -102,7 +148,8 @@ class BackupPage(DeferredRefreshPage):
     def _build_all_panel(self):
         panel, layout = section_panel(
             "모두 백업",
-            "사용자 데이터 + 택틱 + 프로그램 기본 데이터 + 이미지 캐시 + 전역 설정까지 현재 data 폴더 전체를 보관합니다.",
+            "사용자 데이터 · 택틱 · 프로그램 데이터 · 이미지 · 설정. 복원은 다음 실행 시 적용.",
+            visible_subtitle=True,
         )
         row = QHBoxLayout()
         self.backup_btn = BusyButton("모두 백업")
@@ -124,7 +171,8 @@ class BackupPage(DeferredRefreshPage):
     def _build_user_panel(self):
         panel, layout = section_panel(
             "사용자 데이터",
-            "보유 인형 · 리몰딩 · 게임 제대 · 제대 계획 · 리몰딩 설정 · 사용자 분류 · 장비/키 데이터만 백업합니다. 택틱과 프로그램 기본 데이터는 포함하지 않습니다.",
+            "보유 인형 · 장비 · 제대 계획 · 리몰딩 설정 · 사용자 분류. 택틱·전역 설정 제외.",
+            visible_subtitle=True,
         )
         row = QHBoxLayout()
         backup = QPushButton("사용자 데이터 백업")
@@ -142,7 +190,8 @@ class BackupPage(DeferredRefreshPage):
     def _build_program_panel(self):
         panel, layout = section_panel(
             "프로그램 기본 데이터",
-            "REST API/레퍼런스에서 받은 인형 · 무기 · 키 목록, 이미지 캐시 등 다시 내려받을 수 있는 기본 데이터만 백업합니다. 사용자 보유 정보는 포함하지 않습니다.",
+            "게임 참조 데이터 · 이미지 캐시. 사용자 보유 정보 제외.",
+            visible_subtitle=True,
         )
         row = QHBoxLayout()
         self.program_backup_btn = BusyButton("프로그램 데이터 백업")
@@ -159,7 +208,8 @@ class BackupPage(DeferredRefreshPage):
     def _build_tactic_panel(self):
         panel, layout = section_panel(
             "택틱",
-            "택틱 라이브러리와 오버레이 위치 상태만 따로 보관합니다. 다른 사용자 데이터에는 영향을 주지 않습니다.",
+            "택틱 라이브러리 · 오버레이 위치.",
+            visible_subtitle=True,
         )
         row = QHBoxLayout()
         backup = QPushButton("택틱 백업")
@@ -204,17 +254,25 @@ class BackupPage(DeferredRefreshPage):
         if last:
             try:
                 display = datetime.fromisoformat(last).astimezone().strftime("%Y-%m-%d %H:%M")
-            except ValueError:
+            except (ValueError, OverflowError, OSError):
                 display = last
             self.auto_backup_info.setText(f"마지막 자동 백업: {display} · 누적 폴더: {destination}")
         else:
             self.auto_backup_info.setText(f"아직 자동 백업 기록이 없습니다. · 누적 폴더: {destination}")
 
         info = pending_restore_info(self.repo.path.parent)
-        self.cancel_restore_btn.setEnabled(info is not None and not self._job_active)
+        self.cancel_restore_btn.setEnabled(bool(
+            info and not info.get("invalid") and info.get("phase", "prepared") == "prepared"
+            and not self._job_active
+        ))
         if info is not None:
             source = str(info.get("source") or "백업 파일")
-            self.status.setText(f"다음 실행 시 전체 복원 예정 · {source}")
+            if info.get("invalid"):
+                self.status.setText("복원 예약 정보를 확인할 수 없습니다.")
+            elif info.get("phase", "prepared") != "prepared":
+                self.status.setText("이전 복원 작업을 완료해야 합니다.")
+            else:
+                self.status.setText(f"다음 실행 시 전체 복원 예정 · {source}")
         elif not self._job_active:
             self.status.setText("대기 중")
 
@@ -238,6 +296,7 @@ class BackupPage(DeferredRefreshPage):
             else:
                 target.setEnabled(not active)
         for target in (
+            self.auto_restore_btn,
             self.user_backup_btn,
             self.user_restore_btn,
             self.tactic_backup_btn,
@@ -245,7 +304,10 @@ class BackupPage(DeferredRefreshPage):
         ):
             target.setEnabled(not active)
         self.cancel_job_btn.setEnabled(active)
-        self.cancel_restore_btn.setEnabled(not active and pending_restore_info(self.repo.path.parent) is not None)
+        info = pending_restore_info(self.repo.path.parent)
+        self.cancel_restore_btn.setEnabled(bool(
+            not active and info and not info.get("invalid") and info.get("phase", "prepared") == "prepared"
+        ))
         self.progress.setVisible(active)
         if active:
             self.progress.setFormat(text)
@@ -265,7 +327,12 @@ class BackupPage(DeferredRefreshPage):
         self.status.setText("취소 요청됨 · 현재 파일 처리가 끝나면 중단합니다.")
 
     def _cancel_pending_restore(self) -> None:
-        if cancel_pending_restore(self.repo.path.parent):
+        try:
+            cancelled = cancel_pending_restore(self.repo.path.parent)
+        except (OSError, ValueError, RuntimeError) as exc:
+            show_error(self, "복원 예약 취소 실패", exc)
+            return
+        if cancelled:
             self.cancel_restore_btn.setEnabled(False)
             self.status.setText("예약된 전체 복원을 취소했습니다.")
 
@@ -282,9 +349,25 @@ class BackupPage(DeferredRefreshPage):
         self.status.setText("작업 실패")
         show_error(self, "백업 · 복원 실패", error)
 
+    def _start_job(self, button, text, fn, on_result) -> None:
+        if self._job_active:
+            return
+        self._set_job_active(True, button, text)
+        try:
+            self._job_handle = run_cancellable_progress_worker(
+                self.pool, fn, on_progress=self._job_progress,
+                on_result=on_result, on_error=self._job_error,
+                on_finished=lambda: self._finish_job(button),
+            )
+        except Exception as exc:
+            self._finish_job(button)
+            self._job_error(str(exc))
+
     # ---- Full backup ---------------------------------------------------------
 
     def _create_full_backup(self) -> None:
+        if self._job_active:
+            return
         default_name = datetime.now().strftime("gfl2-all-%Y%m%d-%H%M%S.zip")
         path, _ = QFileDialog.getSaveFileName(self, "모두 백업", default_name, "ZIP (*.zip)")
         if not path:
@@ -299,42 +382,44 @@ class BackupPage(DeferredRefreshPage):
                 return
         except OSError:
             pass
-        self._set_job_active(True, self.backup_btn, "모두 백업 중…")
-        self._job_handle = run_cancellable_progress_worker(
-            self.pool,
+        try:
+            settings_payload = self.settings.snapshot()
+        except Exception as exc:
+            self._job_error(str(exc))
+            return
+        self._start_job(
+            self.backup_btn, "모두 백업 중…",
             lambda progress, should_cancel: create_data_backup(
                 self.repo.path,
                 path,
-                settings_payload=self.settings.snapshot(),
+                settings_payload=settings_payload,
                 progress=progress,
                 should_cancel=should_cancel,
             ),
-            on_progress=self._job_progress,
-            on_result=lambda result: self._backup_done(result, "모두 백업"),
-            on_error=self._job_error,
-            on_finished=lambda: self._finish_job(self.backup_btn),
+            lambda result: self._backup_done(result, "모두 백업"),
         )
 
-    def _prepare_full_restore(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "모두 복원", "", "ZIP (*.zip);;모든 파일 (*)")
+    def _prepare_full_restore(self, *, path: str | None = None) -> None:
+        if self._job_active:
+            return
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(self, "모두 복원", "", "ZIP (*.zip);;모든 파일 (*)")
         if not path:
             return
         if QMessageBox.question(
             self,
             "모두 복원",
             "현재 사용자 데이터, 택틱, 프로그램 기본 데이터와 설정을 모두 이 백업으로 교체합니다.\n복원은 다음 실행에서 적용됩니다. 계속할까요?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
-        self._set_job_active(True, self.restore_btn, "전체 백업 검사 중…")
-        self._job_handle = run_cancellable_progress_worker(
-            self.pool,
+        self._start_job(
+            self.restore_btn, "전체 백업 검사 중…",
             lambda progress, should_cancel: prepare_data_restore(
                 self.repo.path, path, progress=progress, should_cancel=should_cancel
             ),
-            on_progress=self._job_progress,
-            on_result=self._full_restore_ready,
-            on_error=self._job_error,
-            on_finished=lambda: self._finish_job(self.restore_btn),
+            self._full_restore_ready,
         )
 
     def _full_restore_ready(self, _result: object) -> None:
@@ -344,6 +429,8 @@ class BackupPage(DeferredRefreshPage):
             self,
             "전체 복원 준비 완료",
             "백업 검사가 끝났습니다. 다음 실행에서 복원됩니다.\n지금 프로그램을 종료할까요?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
         if answer == QMessageBox.StandardButton.Yes:
             self._exit_after_job = True
@@ -351,6 +438,8 @@ class BackupPage(DeferredRefreshPage):
     # ---- User data -----------------------------------------------------------
 
     def _backup_user_data(self) -> None:
+        if self._job_active:
+            return
         default_name = datetime.now().strftime("gfl2-user-data-%Y%m%d-%H%M%S.zip")
         path, _ = QFileDialog.getSaveFileName(self, "사용자 데이터 백업", default_name, "ZIP (*.zip)")
         if not path:
@@ -366,6 +455,8 @@ class BackupPage(DeferredRefreshPage):
         QMessageBox.information(self, "사용자 데이터 백업", f"백업을 완료했습니다.\n{path}")
 
     def _restore_user_data(self) -> None:
+        if self._job_active:
+            return
         path, _ = QFileDialog.getOpenFileName(self, "사용자 데이터 복원", "", "ZIP (*.zip)")
         if not path:
             return
@@ -373,6 +464,8 @@ class BackupPage(DeferredRefreshPage):
             self,
             "사용자 데이터 복원",
             "보유 인형, 리몰딩, 제대/계획, 사용자 분류와 장비·키 데이터를 백업 내용으로 교체할까요?\n택틱과 프로그램 기본 데이터는 유지됩니다.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
         try:
@@ -387,44 +480,43 @@ class BackupPage(DeferredRefreshPage):
     # ---- Program/reference data ---------------------------------------------
 
     def _backup_program_data(self) -> None:
+        if self._job_active:
+            return
         default_name = datetime.now().strftime("gfl2-program-data-%Y%m%d-%H%M%S.zip")
         path, _ = QFileDialog.getSaveFileName(self, "프로그램 데이터 백업", default_name, "ZIP (*.zip)")
         if not path:
             return
         if not path.lower().endswith(".zip"):
             path += ".zip"
-        self._set_job_active(True, self.program_backup_btn, "프로그램 데이터 백업 중…")
-        self._job_handle = run_cancellable_progress_worker(
-            self.pool,
+        self._start_job(
+            self.program_backup_btn, "프로그램 데이터 백업 중…",
             lambda progress, should_cancel: create_program_data_backup(
                 self.repo.path.parent, path, progress=progress, should_cancel=should_cancel
             ),
-            on_progress=self._job_progress,
-            on_result=lambda result: self._backup_done(result, "프로그램 데이터 백업"),
-            on_error=self._job_error,
-            on_finished=lambda: self._finish_job(self.program_backup_btn),
+            lambda result: self._backup_done(result, "프로그램 데이터 백업"),
         )
 
-    def _restore_program_data(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "프로그램 데이터 복원", "", "ZIP (*.zip)")
+    def _restore_program_data(self, *, path: str | None = None) -> None:
+        if self._job_active:
+            return
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(self, "프로그램 데이터 복원", "", "ZIP (*.zip)")
         if not path:
             return
         if QMessageBox.question(
             self,
             "프로그램 데이터 복원",
             "REST API/레퍼런스 기본 데이터와 이미지 캐시만 복원합니다. 사용자 보유 정보와 택틱은 유지됩니다. 계속할까요?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
-        self._set_job_active(True, self.program_restore_btn, "프로그램 데이터 복원 중…")
-        self._job_handle = run_cancellable_progress_worker(
-            self.pool,
+        self._start_job(
+            self.program_restore_btn, "프로그램 데이터 복원 중…",
             lambda progress, should_cancel: restore_program_data_backup(
                 self.repo.path.parent, path, progress=progress, should_cancel=should_cancel
             ),
-            on_progress=self._job_progress,
-            on_result=self._program_restore_done,
-            on_error=self._job_error,
-            on_finished=lambda: self._finish_job(self.program_restore_btn),
+            self._program_restore_done,
         )
 
     def _program_restore_done(self, _result: object) -> None:
@@ -436,6 +528,8 @@ class BackupPage(DeferredRefreshPage):
     # ---- Tactics -------------------------------------------------------------
 
     def _backup_tactics(self) -> None:
+        if self._job_active:
+            return
         default_name = datetime.now().strftime("gfl2-tactics-%Y%m%d-%H%M%S.zip")
         path, _ = QFileDialog.getSaveFileName(self, "택틱 백업", default_name, "ZIP (*.zip)")
         if not path:
@@ -451,6 +545,8 @@ class BackupPage(DeferredRefreshPage):
         QMessageBox.information(self, "택틱 백업", f"택틱을 백업했습니다.\n{path}")
 
     def _restore_tactics(self) -> None:
+        if self._job_active:
+            return
         path, _ = QFileDialog.getOpenFileName(self, "택틱 복원", "", "ZIP (*.zip)")
         if not path:
             return
@@ -458,6 +554,8 @@ class BackupPage(DeferredRefreshPage):
             self,
             "택틱 복원",
             "현재 택틱 라이브러리와 오버레이 위치 상태를 이 백업으로 교체할까요?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
         try:

@@ -9,7 +9,9 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
 import sys
 import tomllib
 import tokenize
@@ -18,7 +20,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 EXCLUDED_DIRS = {
     ".git", ".venv", ".gfl2_build", ".gfl2_runtime", ".gfl2_update", "__pycache__", ".pytest_cache",
-    ".mypy_cache", ".ruff_cache", "build", "dist", "release", "htmlcov", "data", "archive_tools",
+    ".mypy_cache", ".ruff_cache", "build", "dist", "release", "htmlcov", "data", "archive_tools", "internal",
 }
 EXCLUDED_FILES = {".coverage", "coverage.xml", "release-source.json"}
 FORBIDDEN_ACTIVE = (
@@ -85,10 +87,58 @@ def sha256(path: Path) -> str:
 
 def ignored(path: Path) -> bool:
     rel = path.relative_to(ROOT)
+    # The user-supplied font is local build input, never part of a source ZIP.
+    if rel.as_posix() == "src/gfl2tool/resources/fonts/PretendardVariable.ttf":
+        return True
     return path.name in EXCLUDED_FILES or any(
         part in EXCLUDED_DIRS or part.endswith((".egg-info", ".dist-info"))
         for part in rel.parts
     )
+
+
+def release_files() -> list[Path]:
+    """Only explicitly reviewed source files enter a release, never local extras."""
+    inventory = ROOT / "tools/source_release_files.json"
+    if inventory.is_symlink():
+        raise RuntimeError("Source inventory must not be a symbolic link")
+    names = json.loads(inventory.read_text(encoding="utf-8"))
+    if not isinstance(names, list) or not names or any(not isinstance(n, str) for n in names):
+        raise RuntimeError("Invalid source release inventory")
+    if len({n.casefold() for n in names}) != len(names):
+        raise RuntimeError("Duplicate source release inventory path")
+    files = []
+    for name in names:
+        rel = Path(name)
+        if (rel.is_absolute() or rel.as_posix() != name or ".." in rel.parts
+                or "\\" in name or ":" in name or not rel.parts):
+            raise RuntimeError("Invalid source release inventory path")
+        path = ROOT / rel
+        if ignored(path) or any((ROOT.joinpath(*rel.parts[:i])).is_symlink()
+                                for i in range(1, len(rel.parts) + 1)):
+            raise RuntimeError(f"Unsafe approved source path: {name}")
+        if not path.is_file():
+            raise RuntimeError(f"Missing approved source file: {name}")
+        if path.suffix.casefold() == ".zip":
+            # Only the reviewed public static reference is allowed as a nested archive.
+            ref = ROOT / "src/gfl2tool/reference_data/approved_reference"
+            meta = json.loads((ref / "reference_data.json").read_text(encoding="utf-8"))
+            if path.parent != ref or path.name != meta["file"] or sha256(path) != meta["sha256"]:
+                raise RuntimeError("Unapproved nested source archive")
+        files.append(path)
+    if inventory not in files:
+        raise RuntimeError("Source release inventory must include itself")
+    # The allowlist remains explicit: never add local files automatically.
+    # Fail closed when an active Python module or regression test was forgotten.
+    approved = set(files)
+    missing_python = sorted(
+        path.relative_to(ROOT).as_posix()
+        for directory in (ROOT / "src", ROOT / "tests")
+        for path in directory.rglob("*.py")
+        if not ignored(path) and path not in approved
+    )
+    if missing_python:
+        raise RuntimeError(f"Unreviewed Python source or test: {missing_python}")
+    return files
 
 
 def package_version() -> str:
@@ -127,6 +177,8 @@ def _source_manifest_files(files: list[Path]) -> list[Path]:
     tracked: list[Path] = []
     root_scripts = {
         "bootstrap.py",
+        "build_release.bat",
+        "diagnose_python.bat",
         "launcher.ps1",
         "start_gfl2_tools.bat",
         "repair_ocr.bat",
@@ -135,11 +187,16 @@ def _source_manifest_files(files: list[Path]) -> list[Path]:
         "tools/apply_program_update.py",
         "tools/package_release.py",
         "tools/build_executable.py",
+        "tools/verify_release_artifacts.py",
+        "tools/check_windows_release_env.py",
+        "tools/audit_account_loadouts.py",
+        "tools/install_pretendard.py",
         "tools/frozen_main.py",
+        "tools/source_release_files.json",
     }
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
-        if rel in root_scripts or rel.startswith("src/gfl2tool/"):
+        if rel in root_scripts or rel.startswith(("src/gfl2tool/", "src/gf2_account_import/")):
             tracked.append(path)
     return tracked
 
@@ -149,12 +206,20 @@ def source_manifest(version: str, files: list[Path]) -> bytes:
         path.relative_to(ROOT).as_posix(): sha256(path)
         for path in sorted(_source_manifest_files(files), key=lambda item: item.relative_to(ROOT).as_posix())
     }
-    owned_roots = ("src/gfl2tool/", "tests/", "docs/", "schemas/", "tools/")
+    owned_roots = ("src/gfl2tool/", "src/gf2_account_import/", "tests/", "docs/", "schemas/", "tools/")
     owned = [
         path.relative_to(ROOT).as_posix()
         for path in sorted(files, key=lambda item: item.relative_to(ROOT).as_posix())
         if path.relative_to(ROOT).as_posix().startswith(owned_roots)
     ]
+    # Source overlays never redistribute a font binary. Keep the expected
+    # local font path in owned so bootstrap will not quarantine one that
+    # the user installed separately. Windows EXE builds bundle that local font.
+    for font_name in BUNDLED_FONT_FILES:
+        retained_font = f"src/gfl2tool/resources/fonts/{font_name}"
+        if retained_font not in owned:
+            owned.append(retained_font)
+    owned.sort()
     payload = {
         "schema": SOURCE_MANIFEST_SCHEMA,
         "version": version,
@@ -164,7 +229,7 @@ def source_manifest(version: str, files: list[Path]) -> bytes:
     return (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-def audit(expected_version: str) -> dict[str, object]:
+def audit(expected_version: str, *, require_font: bool = False) -> dict[str, object]:
     failures: list[str] = []
     for rel in REQUIRED_RELEASE_DOCS:
         if not (ROOT / rel).is_file():
@@ -174,8 +239,8 @@ def audit(expected_version: str) -> dict[str, object]:
         failures.append(f"version mismatch: {versions!r}, expected={expected_version}")
 
     bundled_fonts = _bundled_font_files()
-    if bundled_fonts != list(BUNDLED_FONT_FILES):
-        failures.append(f"unexpected bundled font resources: {bundled_fonts}")
+    if bundled_fonts not in ([], list(BUNDLED_FONT_FILES)) or (require_font and bundled_fonts != list(BUNDLED_FONT_FILES)):
+        failures.append(f"unexpected or missing bundled font resources: {bundled_fonts}")
     if not (ROOT / "licenses/Pretendard-OFL-1.1.txt").is_file():
         failures.append("Pretendard OFL license missing")
     stale_noto_license = ROOT / "licenses/NotoSansKR-OFL-1.1.txt"
@@ -240,6 +305,7 @@ def audit(expected_version: str) -> dict[str, object]:
             approved_network = {
                 "src/gfl2tool/services/remote_catalog.py",
                 "src/gfl2tool/services/remote_assets.py",
+                "src/gfl2tool/services/asset_bundles.py",
                 "src/gfl2tool/services/app_update.py",
             }
             if rel.as_posix() not in approved_network:
@@ -479,16 +545,19 @@ def audit(expected_version: str) -> dict[str, object]:
 
     # Public module-level helpers can also become dead after a refactor. Unlike
     # methods, they are not invoked by Qt/proxy frameworks, so require at least
-    # one source reference outside their own body. Console-script ``main``
-    # functions are referenced by pyproject metadata rather than Python source.
+    # one reference outside their own body. Include first-party tools as valid
+    # consumers: research CSV readers intentionally live in the service layer
+    # and are invoked from tools/*.py rather than application UI sources.
+    # Console-script ``main`` functions use pyproject metadata.
     source_references: dict[str, list[tuple[Path, int]]] = {}
     parsed_sources: dict[Path, ast.AST] = {}
-    for path in source_paths:
+    for path in [*source_paths, *(ROOT / "tools").glob("*.py")]:
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         except SyntaxError:
             continue
-        parsed_sources[path] = tree
+        if path in source_paths:
+            parsed_sources[path] = tree
         for node in ast.walk(tree):
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                 source_references.setdefault(node.id, []).append((path, node.lineno))
@@ -584,7 +653,7 @@ def audit(expected_version: str) -> dict[str, object]:
 
 def refresh_source_manifest(version: str) -> Path:
     """Write the integrity manifest used by bootstrap/tests from the current source tree."""
-    files = [p for p in ROOT.rglob("*") if p.is_file() and not ignored(p)]
+    files = release_files()
     target = ROOT / "release-source.json"
     payload = source_manifest(version, files)
     temporary = target.with_name(f".{target.name}.tmp")
@@ -612,6 +681,7 @@ def run_build_checks() -> None:
             "src",
             "bootstrap.py",
             "tools/build_executable.py",
+            "tools/install_pretendard.py",
             "tools/package_release.py",
             "tools/apply_program_update.py",
             "tools/frozen_main.py",
@@ -632,16 +702,52 @@ def run_build_checks() -> None:
     subprocess.run([sys.executable, "-c", smoke], cwd=ROOT, check=True)
 
 
-def run_tests() -> None:
-    """Run the release verification suite without pytest AST rewriting.
+def classified_test_batches(shard_size: int) -> list[tuple[str, list[Path]]]:
+    """Validate the explicit test taxonomy and shard by primary suite."""
+    if shard_size < 1:
+        raise ValueError("shard_size must be positive")
+    test_root = ROOT / "tests"
+    paths = set(test_root.rglob("test_*.py")) | set(test_root.rglob("*_test.py"))
+    if not paths:
+        raise RuntimeError("No release tests found")
+    groups = json.loads((test_root / "test_groups.json").read_text(encoding="utf-8"))
+    if not isinstance(groups, dict) or not groups:
+        raise RuntimeError("Invalid test taxonomy")
+    batches = []
+    seen = set()
+    for group, names in sorted(groups.items()):
+        if not isinstance(names, list) or not names or not all(isinstance(name, str) for name in names):
+            raise RuntimeError("Invalid test suite entries")
+        entries = []
+        for name in sorted(names):
+            path = test_root / name
+            if name != path.relative_to(test_root).as_posix() or path not in paths or path in seen:
+                raise RuntimeError("Duplicate or unknown test taxonomy entry")
+            seen.add(path)
+            entries.append(path)
+        batches.extend((group, entries[i:i + shard_size]) for i in range(0, len(entries), shard_size))
+    if seen != paths:
+        raise RuntimeError("Unclassified release test files")
+    return batches
 
-    Python 3.13 on Windows can occasionally crash inside pytest's assertion
-    rewriting machinery while collecting a large test suite.  Assertion
-    rewriting only improves failure messages; it is not required for test
-    correctness.  Release builds therefore keep the full suite but use plain
-    assertions and disable third-party plugin autoloading for a deterministic,
-    isolated build environment.
+
+def run_tests(*, shard_size: int = 20, coverage_report: Path | None = None) -> None:
+    """Run all test files in isolated, deterministic batches.
+
+    Plain assertions and disabled plugin autoload avoid known Windows pytest
+    collection crashes. A failing batch must not hide failures in later batches,
+    and no release is produced if any batch fails. Warnings are errors.
     """
+    if shard_size < 1:
+        raise ValueError("shard_size must be positive")
+    if coverage_report is not None:
+        coverage_report = coverage_report.resolve()
+        if coverage_report.exists():
+            raise FileExistsError(f"Coverage report already exists: {coverage_report}")
+        if coverage_report.suffix.lower() != ".json":
+            raise ValueError("Coverage report must be a JSON file")
+        if coverage_report.is_relative_to(ROOT):
+            raise ValueError("Coverage report must be outside the source tree")
     subprocess.run(
         [sys.executable, "-m", "compileall", "-q", "src", "bootstrap.py", "tests"],
         cwd=ROOT,
@@ -649,12 +755,28 @@ def run_tests() -> None:
     )
     env = os.environ.copy()
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
-    subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "--assert=plain"],
-        cwd=ROOT,
-        check=True,
-        env=env,
-    )
+    batches = classified_test_batches(shard_size)
+    failures = []
+    with tempfile.TemporaryDirectory(prefix="gfl2-coverage-") as temp:
+        if coverage_report is not None:
+            env["COVERAGE_FILE"] = str(Path(temp) / ".coverage")
+        for index, (group, batch) in enumerate(batches, 1):
+            print(f"Test batch {index}/{len(batches)} [{group}] ({len(batch)} files)", flush=True)
+            command = [sys.executable, "-m"]
+            if coverage_report is not None:
+                command.extend(["coverage", "run", "--parallel-mode", "--branch", "--source=src", "-m"])
+            command.extend(["pytest", "-q", "--assert=plain", "-W", "error"])
+            command.extend(path.relative_to(ROOT).as_posix() for path in batch)
+            result = subprocess.run(command, cwd=ROOT, check=False, env=env)
+            if result.returncode:
+                failures.append((index, result.returncode))
+        if failures:
+            raise RuntimeError(f"Release test batches failed: {failures}")
+        if coverage_report is not None:
+            coverage_report.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run([sys.executable, "-m", "coverage", "combine"], cwd=ROOT, env=env, check=True)
+            subprocess.run([sys.executable, "-m", "coverage", "json", "-o", str(coverage_report)],
+                           cwd=ROOT, env=env, check=True)
 
 
 def _release_zip_datetime(version: str) -> tuple[int, int, int, int, int, int]:
@@ -692,39 +814,113 @@ def _write_zip_entry(
     zf.writestr(info, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=7)
 
 
-def package(version: str, output: Path) -> tuple[Path, Path, Path]:
+def _source_release_stem(version: str) -> str:
+    # User-facing RC naming: gfl2-tools-vX.Y.Z-source-RC1.zip.
+    # Internal version retains the -RC suffix so update comparisons are correct.
+    match = re.fullmatch(r"(\d+(?:\.\d+)+)-(RC\d+)", version, flags=re.IGNORECASE)
+    if match:
+        return f"gfl2-tools-v{match.group(1)}-source-{match.group(2).upper()}"
+    return f"gfl2-tools-v{version}-source"
+
+
+def verify_archive(archive: Path, names: set[str], manifest_name: str,
+                   hashes: dict[str, str]) -> None:
+    """Check the exact member set, CRC and tracked hashes before publication."""
+    with zipfile.ZipFile(archive) as zf:
+        entries = zf.namelist()
+        if len(entries) != len(names) or set(entries) != names:
+            raise RuntimeError("Release archive member set mismatch")
+        manifest = json.loads(zf.read(manifest_name))
+        if manifest.get("files") != hashes:
+            raise RuntimeError("Release archive manifest mismatch")
+        for name in entries:
+            digest = hashlib.sha256()
+            with zf.open(name) as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if name in hashes and digest.hexdigest() != hashes[name]:
+                raise RuntimeError(f"Release archive hash mismatch: {name}")
+
+
+def stage_release(output: Path, names: tuple[str, ...], prepare) -> tuple[Path, ...]:
+    """Prepare a complete release before replacing existing output files.
+
+    Roll back ordinary publication failures; preserve the staging directory if
+    rollback itself fails. This is not a crash-atomic multi-file transaction.
+    """
     output.mkdir(parents=True, exist_ok=True)
-    zip_path = output / f"gfl2-tools-v{version}-source.zip"
-    sha_path = output / f"gfl2-tools-v{version}-source.sha256"
-    manifest_path = output / f"gfl2-tools-v{version}-source.release.json"
-    zip_path.unlink(missing_ok=True)
+    targets = tuple(output / name for name in names)
+    for target in targets:
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise RuntimeError(f"Unsafe release output: {target}")
+    stage = Path(tempfile.mkdtemp(prefix=".gfl2-release-", dir=output))
+    backup = stage / "previous"
+    keep_stage = False
+    moved = []
+    published = []
+    try:
+        prepare(stage)
+        if any(not (stage / name).is_file() for name in names):
+            raise RuntimeError("Incomplete staged release")
+        backup.mkdir()
+        try:
+            for target in targets:
+                if target.exists():
+                    target.replace(backup / target.name)
+                    moved.append(target)
+            for target in targets:
+                (stage / target.name).replace(target)
+                published.append(target)
+        except BaseException:
+            try:
+                for target in reversed(published):
+                    target.unlink()
+                for target in reversed(moved):
+                    (backup / target.name).replace(target)
+            except BaseException as exc:
+                keep_stage = True
+                raise RuntimeError(f"Release rollback failed; preserve {stage}") from exc
+            raise
+        return targets
+    finally:
+        if not keep_stage:
+            shutil.rmtree(stage, ignore_errors=True)
 
-    # Release archives are intentionally rootless. Extracting directly into an
-    # existing project folder therefore replaces src/ and root scripts instead
-    # of creating a nested version directory that can leave a mixed source tree.
-    files = [p for p in ROOT.rglob("*") if p.is_file() and not ignored(p)]
-    source_manifest_bytes = source_manifest(version, files)
-    zip_datetime = _release_zip_datetime(version)
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=7) as zf:
-        for path in sorted(files, key=lambda item: item.relative_to(ROOT).as_posix()):
-            rel = path.relative_to(ROOT).as_posix()
-            _write_zip_entry(zf, rel, path.read_bytes(), date_time=zip_datetime)
-        _write_zip_entry(zf, "release-source.json", source_manifest_bytes, date_time=zip_datetime)
 
-    digest = sha256(zip_path)
-    sha_path.write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8")
-    manifest = {
-        "version": version,
-        "archive": zip_path.name,
-        "sha256": digest,
-        "file_count": len(files) + 1,
-        "qt_only": True,
-        "kind": "source",
-        "archive_layout": "overlay-root",
-        "source_integrity_manifest": "release-source.json",
-    }
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    return zip_path, sha_path, manifest_path
+def package(version: str, output: Path) -> tuple[Path, Path, Path]:
+    stem = _source_release_stem(version)
+    names = (f"{stem}.zip", f"{stem}.sha256", f"{stem}.release.json")
+
+    def prepare(stage: Path) -> None:
+        zip_path, sha_path, manifest_path = (stage / name for name in names)
+        # Rootless archives allow existing installations to be overlaid.
+        files = release_files()
+        source_manifest_bytes = source_manifest(version, files)
+        hashes = json.loads(source_manifest_bytes)["files"]
+        zip_datetime = _release_zip_datetime(version)
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=7) as zf:
+            for path in sorted(files, key=lambda item: item.relative_to(ROOT).as_posix()):
+                rel = path.relative_to(ROOT).as_posix()
+                _write_zip_entry(zf, rel, path.read_bytes(), date_time=zip_datetime)
+            _write_zip_entry(zf, "release-source.json", source_manifest_bytes, date_time=zip_datetime)
+        verify_archive(zip_path, {p.relative_to(ROOT).as_posix() for p in files} | {"release-source.json"},
+                       "release-source.json", hashes)
+        digest = sha256(zip_path)
+        sha_path.write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8")
+        manifest = {
+            "version": version,
+            "archive": zip_path.name,
+            "sha256": digest,
+            "file_count": len(files) + 1,
+            "qt_only": True,
+            "kind": "source",
+            "archive_layout": "overlay-root",
+            "source_integrity_manifest": "release-source.json",
+        }
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    archive, checksum, manifest = stage_release(output, names, prepare)
+    return archive, checksum, manifest
 
 
 def main() -> int:
@@ -735,7 +931,10 @@ def main() -> int:
     )
     parser.add_argument("--output", type=Path, default=ROOT / "release")
     parser.add_argument("--skip-tests", action="store_true")
+    parser.add_argument("--coverage-report", type=Path, help="Optional JSON branch coverage report outside the source tree")
     args = parser.parse_args()
+    if args.skip_tests and args.coverage_report is not None:
+        parser.error("--coverage-report requires tests")
 
     version = package_version()
     if args.version and args.version != version:
@@ -748,7 +947,7 @@ def main() -> int:
         return 2
     refresh_source_manifest(version)
     if not args.skip_tests:
-        run_tests()
+        run_tests(coverage_report=args.coverage_report)
     zip_path, sha_path, manifest_path = package(version, args.output.resolve())
     print(json.dumps({
         "audit": report,

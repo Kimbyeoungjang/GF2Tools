@@ -31,3 +31,25 @@ def test_version_file_keeps_full_display_version(tmp_path):
     assert "prodvers=(1,0,4,0)" in text
     assert "StringStruct('FileVersion', '1.0.4-RC0')" in text
     assert "StringStruct('ProductVersion', '1.0.4-RC0')" in text
+
+
+def test_binary_zip_validates_manifest_and_preserves_previous_release(tmp_path):
+    import hashlib
+    import json
+    import pytest
+    import zipfile
+
+    bundle = tmp_path / 'bundle'
+    bundle.mkdir()
+    (bundle / 'GF2Tools.exe').write_bytes(b'mock exe')
+    build_executable._write_binary_manifest(bundle, '2.0.0')
+    output = tmp_path / 'release'
+    artifacts = build_executable._zip_bundle(bundle, output, '2.0.0')
+    old = [p.read_bytes() for p in artifacts]
+    with zipfile.ZipFile(artifacts[0]) as zf:
+        assert zf.read('GF2Tools.exe') == b'mock exe'
+    assert json.loads(old[2])['sha256'] == hashlib.sha256(old[0]).hexdigest()
+    (bundle / 'GF2Tools.exe').write_bytes(b'changed exe')
+    with pytest.raises(RuntimeError, match='hash mismatch'):
+        build_executable._zip_bundle(bundle, output, '2.0.0')
+    assert [p.read_bytes() for p in artifacts] == old

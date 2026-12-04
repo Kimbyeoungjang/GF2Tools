@@ -76,9 +76,7 @@ class TacticUnitsDialog(QDialog):
         self._updating = False
 
         self.setWindowTitle("택틱 사용 인형 관리")
-        self.resize(1180, 820)
-        self.setMinimumSize(980, 700)
-        root = dialog_layout(self)
+        root = dialog_layout(self, preferred=(1180, 820), minimum=(980, 700))
         root.addWidget(page_title("택틱 사용 인형 관리"))
         self._build_editor(root)
         self._build_footer(root)

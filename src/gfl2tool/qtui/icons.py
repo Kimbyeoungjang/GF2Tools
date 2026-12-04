@@ -155,6 +155,8 @@ _DRAWERS: dict[str, Callable[[QPainter], None]] = {
     "checklist": _checklist,
     "inventory": _inventory,
     "formation": _formation,
+    "ability": _optimizer,
+    "support": _formation,
     "remolding_optimizer": _optimizer,
     "cooking": _cooking,
     "affinity": _affinity,

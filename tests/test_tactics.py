@@ -214,3 +214,108 @@ def test_arrow_caption_normalization_is_bounded():
 
     assert normalize_arrow_text("   ") == ""
     assert len(normalize_arrow_text("가" * 40)) == 24
+
+
+def test_tactic_editor_snapshot_rejects_restored_library(tmp_path):
+    import pytest
+    store = TacticStore(tmp_path / 'data')
+    store.save([Tactic(title='Original')], expected=None)
+    snapshot = store.library_snapshot()
+    draft = store.decode_library(snapshot)
+    draft[0].title = 'Unsaved draft'
+    store.save([Tactic(title='Restored')])
+    restored = store.library_path.read_bytes()
+    with pytest.raises(ValueError, match='변경'):
+        store.save(draft, expected=snapshot)
+    assert store.library_path.read_bytes() == restored
+    assert store.load()[0].title == 'Restored'
+    latest = store.library_snapshot()
+    store.save([Tactic(title='New edit')], expected=latest)
+    assert store.load()[0].title == 'New edit'
+
+
+def test_tactic_overlay_cannot_overwrite_restored_state_or_library(tmp_path):
+    import pytest
+    store = TacticStore(tmp_path / 'data')
+    tactic = Tactic(title='Original')
+    store.save([tactic])
+    library = store.library_snapshot()
+    store.save_overlay_states({tactic.tactic_id: {'x': 1}})
+    snapshot = store.overlay_snapshot()
+    store.save_overlay_states({tactic.tactic_id: {'x': 200}})
+    restored = store.overlay_state_path.read_bytes()
+    with pytest.raises(ValueError, match='변경'):
+        store.save_overlay_states({tactic.tactic_id: {'x': 3}}, expected=snapshot, expected_library=library)
+    assert store.overlay_state_path.read_bytes() == restored
+    snapshot = store.overlay_snapshot()
+    store.save([Tactic(title='Other library')])
+    with pytest.raises(ValueError, match='변경'):
+        store.save_overlay_states({}, expected=snapshot, expected_library=library)
+    assert store.overlay_state_path.read_bytes() == restored
+
+
+def test_tactic_writes_blocked_during_backup_and_pending_restore(tmp_path):
+    import pytest
+    from gfl2tool.services.data_operation_guard import exclusive_data_root, DataOperationBusy
+    from gfl2tool.services.data_backup import PENDING_RESTORE_NAME
+    store = TacticStore(tmp_path / 'data')
+    store.save([Tactic(title='Original')])
+    previous = store.library_path.read_bytes()
+    with exclusive_data_root(store.data_dir):
+        with pytest.raises(DataOperationBusy):
+            store.save([])
+        with pytest.raises(DataOperationBusy):
+            store.save_overlay_states({})
+    (tmp_path / PENDING_RESTORE_NAME).write_text('{"schema": 1}')
+    with pytest.raises(RuntimeError, match='복원'):
+        store.save([])
+    with pytest.raises(RuntimeError, match='복원'):
+        store.save_overlay_states({})
+    assert store.library_path.read_bytes() == previous
+    assert not store.overlay_state_path.exists()
+
+
+def test_tactic_snapshot_protects_real_backup_restore(tmp_path):
+    import pytest
+    from gfl2tool.repository import Repository
+    from gfl2tool.services.data_exchange import export_user_data_bundle, import_user_data_bundle
+    data = tmp_path / 'data'
+    store = TacticStore(data)
+    original = Tactic(title='Backup')
+    store.save([original])
+    store.save_overlay_states({original.tactic_id: {'x': 100}})
+    with Repository(data / 'gfl2.db') as repo:
+        archive = tmp_path / 'tactic.zip'
+        export_user_data_bundle(repo, archive, keys=['tactics'])
+        store.save([Tactic(title='Live edit')])
+        live = store.library_snapshot()
+        draft = store.decode_library(live)
+        draft[0].title = 'Stale edit'
+        import_user_data_bundle(repo, archive, keys=['tactics'], replace=True)
+        assert store.load()[0].title == 'Backup'
+        with pytest.raises(ValueError, match='변경'):
+            store.save(draft, expected=live)
+        assert store.load()[0].title == 'Backup'
+
+
+def test_tactics_page_reloads_restored_library_on_activation(tmp_path, monkeypatch):
+    import pytest
+    monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    pytest.importorskip('PySide6')
+    from PySide6.QtWidgets import QApplication
+    from gfl2tool.repository import Repository
+    from gfl2tool.qtui.data import OwnedDollCatalog
+    from gfl2tool.qtui.images import PortraitLoader
+    from gfl2tool.qtui.pages.tactics import TacticsPage
+    app = QApplication.instance() or QApplication([])
+    with Repository(tmp_path / 'data' / 'db.sqlite') as repo:
+        store = TacticStore(repo.path.parent)
+        store.save([Tactic(title='Before')])
+        page = TacticsPage(repo, OwnedDollCatalog(repo), PortraitLoader())
+        page.refresh()
+        assert page.tactics[0].title == 'Before'
+        store.save([Tactic(title='Restored')])
+        page.refresh()
+        assert page.tactics[0].title == 'Restored'
+        page.deleteLater()
+        app.processEvents()

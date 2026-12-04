@@ -20,15 +20,23 @@ def test_affinity_uses_same_grouped_doll_picker_as_formation() -> None:
 def test_affinity_optimal_gift_panel_shows_ranked_needed_counts() -> None:
     source = AFFINITY_PAGE.read_text(encoding="utf-8")
     assert 'section_panel("최적의 선물 개수")' in source
-    assert '["선물", "종류", "1개 결합도", "필요 개수", "예상 초과"]' in source
-    assert "best_gift_table" in source
+    assert "best_gift_cards = QHBoxLayout" in source
+    assert "ScrollBarAlwaysOff" in source
+    assert "AssetLabel(self.portraits, path, edge=64)" in source
+    assert 'f"× {quantity:,}"' in source
+    assert "optimal_affinity_plan" in source
+    assert "self.plan_boxes" in source
+    assert "self.item_link_store.resolved_links()" in source
 
 
 def test_startup_program_data_work_is_visible_in_sidebar_activity_area() -> None:
     source = MAINWINDOW.read_text(encoding="utf-8")
     assert 'activity_owner = "program-data-update"' in source
-    assert 'show_activity("프로그램 데이터 · 업데이트 확인 중…")' in source
+    assert 'self._set_background_activity(activity_owner, "프로그램 데이터 · 업데이트 확인 중…")' in source
     assert 'show_activity("프로그램 데이터 · 다운로드 및 설치 중…")' in source
+    assert "on_progress=install_progress" in source
+    assert "page._program_handle = run_cancellable_progress_worker(" in source
+    assert "_wait_for_program_cancel_then_close" in source
 
 
 def test_update_ui_hides_internal_implementation_details() -> None:

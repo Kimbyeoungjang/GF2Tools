@@ -92,6 +92,10 @@ def test_release_package_is_byte_deterministic(tmp_path, monkeypatch):
     nested = project / "src"
     nested.mkdir()
     (nested / "한글.txt").write_text("B", encoding="utf-8")
+    (project / "tools").mkdir()
+    (project / "tools/source_release_files.json").write_text(
+        '["a.txt", "src/한글.txt", "tools/source_release_files.json"]', encoding="utf-8"
+    )
     monkeypatch.setattr(module, "ROOT", project)
 
     first = tmp_path / "out1"
@@ -188,3 +192,29 @@ def test_shared_error_dialog_is_used_for_sync_and_worker_failures():
     ):
         source = (ROOT / rel).read_text(encoding="utf-8")
         assert "show_error" in source
+
+
+def test_reference_catalog_reuses_one_signature_for_unowned_dolls(tmp_path, monkeypatch):
+    with Repository(tmp_path / "catalog.db") as repo:
+        repo.replace_dolls([Doll(1008, "네메시스", 60, 1)])
+        catalog = OwnedDollCatalog(repo)
+        calls = []
+        original = repo.rows
+
+        def tracked(table, **kwargs):
+            calls.append(table)
+            return original(table, **kwargs)
+
+        monkeypatch.setattr(repo, "rows", tracked)
+        entries = catalog.all_reference_entries_with_portraits()
+        assert len(entries) > 1
+        assert any(not entry["owned"] for entry in entries)
+        assert calls.count("dolls") == 1
+        # A second lookup may still inspect the current DB to detect changes.
+        calls.clear()
+        assert catalog.all_reference_entries_with_portraits() == entries
+        assert calls.count("dolls") == 1
+        assert calls.count("remolding_character_profiles") == 1
+        repo.set_doll_favorite(1008, True)
+        refreshed = catalog.all_reference_entries_with_portraits()
+        assert next(row for row in refreshed if row["doll_id"] == 1008)["favorite"]

@@ -84,27 +84,3 @@ def test_nested_repository_transactions_roll_back_inner_writes_with_outer_failur
         assert repo.get_meta("outer") is None
         assert repo.get_meta("inner") is None
         assert not repo.con.in_transaction
-
-
-
-
-
-
-def _current_master_payload(tmp_path, *, version: str, marker: str) -> dict:
-    from gfl2tool.services.game_master import MASTER_SCHEMA_ID, MASTER_SCHEMA_VERSION
-    return {
-        "schema_id": MASTER_SCHEMA_ID,
-        "schema_version": MASTER_SCHEMA_VERSION,
-        "generated_at": "2026-08-31T00:00:00+00:00",
-        "game_root": str(tmp_path),
-        "game_version": version,
-        "counts": {"dolls": 0},
-        "dolls": {},
-        "marker": marker,
-    }
-
-
-
-
-
-

@@ -184,8 +184,8 @@ def test_v107_ui_contracts_expose_compact_ordered_overlay_support_preset_and_ran
     assert "proportional_overlay_scale" in overlay
     assert "def resizeEvent(self, event)" in overlay
     assert '"scale": int(round(self._ui_scale * 100))' in overlay
-    assert 'QPushButton("스킬사이클 순서")' in formation
-    assert 'QPushButton("스킬사이클 오버레이")' in formation
+    assert 'QPushButton("스킬 사이클 순서")' in formation
+    assert 'QPushButton("스킬 사이클 오버레이")' in formation
     assert 'QPushButton("공유 코드")' in formation
     assert 'share_menu.addAction("스킬 사이클 코드 복사")' in formation
     assert 'share_menu.addAction("제대 코드 복사")' in formation
@@ -255,7 +255,6 @@ def test_v107_overlay_final_touch_defaults_shift_ratio_and_large_share_import() 
     assert "Shift를 누른 채 끌면 현재 비율 유지" in formation_overlay
     assert "Shift를 누른 채 끌면 현재 비율 유지" in tactic_overlay
     assert "SHARE_CODE_DIALOG_SIZE = (700, 390)" in share_dialog
-    assert "self.resize(1040, 760)" in cycle_dialog
-    assert "self.setMinimumSize(760, 560)" in cycle_dialog
+    assert "dialog_layout(self, preferred=(1040, 760), minimum=(760, 560))" in cycle_dialog
     assert "prompt_share_code(" in cycle_dialog
     assert "prompt_share_code(" in formation

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import math
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
+from functools import lru_cache
+from fractions import Fraction
+from itertools import combinations
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
@@ -14,6 +17,9 @@ from .remolding_recommendation import RemoldingRecommendationService
 
 # The current planner owns one physical equipment domain: remoldings.
 FORMATION_AUTO_CATEGORIES = frozenset({"remolding"})
+# Bound exact searches by actual complete assignments, not inventory size.
+_MAX_EXACT_ALLOCATION_STATES = 2400
+_MAX_LOCAL_METRIC_CACHE = 4096
 
 
 def _hungarian_max(weights: list[list[float]], should_cancel: Callable[[], bool] | None = None) -> list[int | None]:
@@ -24,6 +30,15 @@ def _hungarian_max(weights: list[list[float]], should_cancel: Callable[[], bool]
     """
     if not weights:
         return []
+    # NaN/Inf scores can poison the Hungarian cost matrix and prevent progress.
+    # Fail clearly rather than leaving the optimizer thread in a nonterminating
+    # loop when a user-edited weight is invalid.
+    try:
+        valid = all(type(weight) in (int, float) and math.isfinite(weight) for row in weights for weight in row)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("리몰딩 배치 점수에 올바르지 않은 값이 있습니다.") from exc
+    if not valid:
+        raise ValueError("리몰딩 배치 점수에 NaN 또는 무한대가 포함되어 있습니다.")
     if should_cancel and should_cancel():
         raise InterruptedError("작업이 취소되었습니다.")
     n = len(weights)
@@ -139,6 +154,50 @@ def _raise_if_cancelled(should_cancel: Callable[[], bool] | None) -> None:
         raise InterruptedError("작업이 취소되었습니다.")
 
 
+@lru_cache(maxsize=32768)
+def _exact_weighted_score(score: str, multiplier: str) -> Fraction:
+    return Fraction(score) * Fraction(multiplier)
+
+
+def _bounded_allocation_count(required: tuple[int, ...], available: int, cap: int,
+                              should_cancel=None) -> int:
+    """Exact count up to cap, or cap+1 if enumeration would exceed it."""
+    _raise_if_cancelled(should_cancel)
+    required = tuple(n for n in required if n > 0)
+    demand = sum(required)
+    if available >= demand:
+        # Full supply forces each destination to take its entire capacity.
+        count, left = 1, available
+        for need in required:
+            _raise_if_cancelled(should_cancel)
+            count *= math.comb(left, need)
+            if count > cap:
+                return cap + 1
+            left -= need
+        return min(count, cap + 1)
+    # Short supply uses every item. Count unordered groups, stopping as
+    # soon as a positive partial sum establishes that the budget is exceeded.
+    suffix = [0] * (len(required) + 1)
+    for index in range(len(required) - 1, -1, -1):
+        suffix[index] = suffix[index + 1] + required[index]
+
+    @lru_cache(maxsize=None)
+    def count_ways(index: int, left: int) -> int:
+        _raise_if_cancelled(should_cancel)
+        if not left:
+            return 1
+        if index == len(required):
+            return 0
+        total = 0
+        for take in range(max(0, left - suffix[index + 1]), min(required[index], left) + 1):
+            total += math.comb(left, take) * count_ways(index + 1, left - take)
+            if total > cap:
+                return cap + 1
+        return total
+
+    return min(count_ways(0, available), cap + 1)
+
+
 class _RemoldingAllocationPlanner:
     """Internal staged planner for global physical-remolding allocation.
 
@@ -160,12 +219,31 @@ class _RemoldingAllocationPlanner:
         character_priority_order: Iterable[str] | None,
         character_level_override: int | None,
         should_cancel: Callable[[], bool] | None,
+        excluded_uids: set[str] | None = None,
+        on_progress: Callable[[dict], None] | None = None,
+        exhaustive_limit: int | None = None,
+        search_mode: str = "auto",
     ) -> None:
+        self.on_progress = on_progress
+        if exhaustive_limit is not None and (type(exhaustive_limit) is not int or not 1 <= exhaustive_limit <= 1_000_000):
+            raise ValueError("전수탐색 제한은 1~1,000,000 조합입니다.")
+        if search_mode not in {"fast", "auto", "exact"} or (search_mode == "fast" and exhaustive_limit is not None):
+            raise ValueError("리몰딩 계산 방식이 올바르지 않습니다.")
+        self.search_mode = search_mode
+        self.exhaustive_limit = exhaustive_limit
         self.optimizer = optimizer
         self.repo = optimizer.repo
         self.recommendation = optimizer.recommendation
         self.should_cancel = should_cancel
-        raw_keys = [str(k) for k in character_keys if self.recommendation.has_character(str(k))]
+        self.excluded_uids = {str(uid) for uid in (excluded_uids or set())}
+        # Do not silently drop unknown Dolls: this can produce a "successful"
+        # partial formation without the character that the user requested.
+        # Duplicates are also normalized so one Doll cannot reserve two sets.
+        supplied = [str(k).strip() for k in character_keys if str(k).strip()]
+        unknown = sorted({key for key in supplied if not self.recommendation.has_character(key)})
+        if unknown:
+            raise ValueError("등록되지 않은 인형 규칙: " + ", ".join(unknown[:8]))
+        raw_keys = list(dict.fromkeys(supplied))
         requested_order: list[str] = []
         seen_priority: set[str] = set()
         if character_priority_order is not None:
@@ -187,6 +265,16 @@ class _RemoldingAllocationPlanner:
             key: index + 1 for index, key in enumerate(self.character_priority_order)
         }
         self.characters = {key: self.recommendation.get_character(key) for key in self.keys}
+        # A pre-release Doll with a known duty gets an editable provisional
+        # six-slot allocation. An entirely unknown duty has *no* slot rules;
+        # silently returning a zero-piece "optimal" solution would be false.
+        missing_slots = [
+            key for key, char in self.characters.items()
+            if sum(max(0, int(spec.get("count") or 0))
+                   for spec in char.get("slotDistribution", [])) != 6
+        ]
+        if missing_slots:
+            raise ValueError("장착 칸 구성을 먼저 설정하세요: " + ", ".join(missing_slots[:8]))
         self.priority_character_keys = {
             str(k) for k in (priority_character_keys or set()) if str(k) in self.keys
         }
@@ -207,17 +295,134 @@ class _RemoldingAllocationPlanner:
         self.character_levels: dict[str, int] = {}
         self.phenomenon_goal_stage: dict[str, str] = {}
         self.phenomenon_goal: dict[str, dict[str, int]] = {}
+        self.phenomenon_rules_complete = True
+        self.unverified_character_keys: list[str] = []
         self.score_cache: dict[str, dict[str, dict[str, Any]]] = {}
+        self._search_candidates: dict[str, list[dict[str, Any]]] | None = None
+
+    def _report_progress(self, detail: str, done: int | None = None,
+                         total: int | None = None, unit: str = '작업') -> None:
+        if self.on_progress:
+            event = {'detail': detail}
+            if done is not None and total is not None and total > 0:
+                event.update(work_done=done, work_total=total, work_unit=unit)
+            self.on_progress(event)
 
     def run(self) -> dict[str, Any]:
+        self._report_progress('리몰딩 데이터 준비')
         self._prepare_targets()
         self._prepare_inventory()
+        if self.search_mode == 'exact' and self.exhaustive_limit is None and self.allocation_count(1_000_000) <= 1_000_000:
+            self.exhaustive_limit = 1_000_000
+        if self.exhaustive_limit is not None and self.allocation_count(self.exhaustive_limit) > self.exhaustive_limit:
+            raise ValueError("전수탐색 조합 수가 지정한 한도를 초과합니다. 대상 인형을 줄이거나 일반 계산을 선택하세요.")
         self._prepare_phenomenon_goals()
+        if self.search_mode == "exact" and not self.phenomenon_rules_complete:
+            raise ValueError("정확 모드: 현상 발동 규칙 자료 부족으로 최적성 증명 불가")
         self._prepare_scores()
+        self._search_candidates = {factor: self._equivalent_candidates(factor)
+                                   for factor in _REMOLDING_FACTORS}
+        self._report_progress('배치 탐색 시작')
         allocations = self._search_best_allocation()
+        self._report_progress('목표 달성 재조정')
         allocations = self._saturation_rebalance(allocations)
-        allocations = self._global_swap_rebalance(allocations)
-        return self._build_result(allocations)
+        if self.search_mode != 'fast':
+            self._report_progress('인형 간 교환 재조정')
+            allocations = self._global_swap_rebalance(allocations)
+        self._exact_small_proven = False
+        if self.search_mode != 'fast':
+            self._report_progress('소규모 전수탐색 확인')
+            allocations = self._exact_small_improvement(allocations)
+        if self.exhaustive_limit is not None and not self._exact_small_proven:
+            raise ValueError("모든 후보의 점수를 검증하지 못해 전수탐색을 완료할 수 없습니다.")
+        if not self._exact_small_proven and self.search_mode != 'fast':
+            self._report_progress('현상 미달 복수 교체 탐색')
+            allocations = self._paired_phenomenon_rebalance(allocations)
+        if not self._valid_allocation(allocations):
+            raise ValueError("리몰딩 배치 검증 실패: 보유 UID 또는 장착 수량 불일치")
+        # The exhaustive oracle remains the source of truth for tiny inputs.
+        # CP-SAT extends exact optimization to larger sets when installed.
+        # Crucially, keep the old allocation unless the *actual existing* metric
+        # verifies the returned candidate is not worse.
+        from .remolding_cpsat import solve
+        from .remolding_cpsat import SolverResult
+        if self.search_mode == 'fast':
+            solver = SolverResult(None, "heuristic_only", False, 0.0)
+        elif self._exact_small_proven:
+            # A completed independent proof needs no additional native solve.
+            solver = SolverResult(None, "not_needed", False, 0.0)
+        else:
+            try:
+                self._report_progress('최적화 솔버 준비')
+                solver = solve(self, allocations, should_cancel=self.should_cancel,
+                               time_limit=None if self.search_mode == "exact" else (30.0 if len(self.keys) == 1 else 60.0),
+                               **({"max_binary_variables": 100_000} if self.search_mode == "exact" else {}),
+                               on_progress=lambda done, total: self._report_progress(
+                                   '정수 최적화 단계', done, total, '목표'))
+            except (ValueError, TypeError, OverflowError, RuntimeError, AttributeError):
+                # Solver/native-model API errors must never discard a valid plan.
+                solver = SolverResult(None, "model_error", False, 0.0)
+        used_solver = False
+        if solver.allocation is not None and not self._valid_allocation(solver.allocation):
+            solver.status = "invalid_solution"
+            solver.optimal = False
+        elif solver.allocation is not None:
+            baseline = self._allocation_metric(allocations, *self._status_summaries(allocations))
+            candidate = self._allocation_metric(solver.allocation, *self._status_summaries(solver.allocation))
+            if self._exact_small_proven and candidate > baseline:
+                # Independent exhaustive enumeration and solver evaluation
+                # cannot both be right. Keep the independently audited oracle.
+                solver.status = "oracle_mismatch"
+                solver.optimal = False
+            elif candidate >= baseline:
+                allocations = solver.allocation
+                used_solver = True
+            elif solver.optimal:
+                # A purported proof that contradicts our independent evaluator
+                # is unsafe, including potential future objective changes.
+                solver.status = "metric_mismatch"
+                solver.optimal = False
+        self._report_progress('리몰딩 결과 검증')
+        result = self._build_result(allocations)
+        # Report the engine that supplied the FINAL allocation, not merely a
+        # solver we attempted. An exact exhaustive proof remains valid when
+        # an optional solver is absent, rejects input, or fails to build.
+        rules_complete = self.phenomenon_rules_complete
+        # Solver flags are only a proof when *all* lexicographic objectives
+        # were completed. Incomplete/missing candidates cannot advertise an
+        # OPTIMAL result, regardless of a stale or incorrect status string.
+        cp_certified = bool(
+            used_solver and solver.optimal and solver.status == "optimal"
+            and solver.phases_total > 0
+            and solver.phases_done == solver.phases_total
+        )
+        certified = self._exact_small_proven or cp_certified
+        displayed_status = ("optimal" if self._exact_small_proven
+                            else "invalid_solution" if not used_solver and solver.status == "optimal"
+                            else "feasible" if used_solver and solver.status == "optimal" and not cp_certified
+                            else solver.status)
+        if self.search_mode == 'exact' and not (rules_complete and certified):
+            raise ValueError(f"정확 모드: 최적성 증명 실패 ({solver.status if rules_complete else 'rules_incomplete'}). 대상 인형을 줄이거나 자동 모드를 선택하세요.")
+        result["solver"] = {
+            "backend": ("exhaustive" if self._exact_small_proven
+                        else "cp-sat" if used_solver else "heuristic"),
+            "status": displayed_status,
+            "search_mode": self.search_mode,
+            "optimal": bool(rules_complete and certified),
+            "elapsed_seconds": round(float(solver.elapsed), 3),
+            "phases_done": solver.phases_done,
+            "phases_total": solver.phases_total,
+            "equivalent_candidates_removed": sum(
+                len(self.pieces_by_factor[f]) - len(self._search_candidates[f])
+                for f in _REMOLDING_FACTORS),
+        }
+        if solver.status not in {"unavailable", "optimal", "not_needed"}:
+            # Keep diagnostic provenance without cluttering the UI.
+            result["solver"]["attempt_status"] = solver.status
+        if not rules_complete:
+            result["solver"]["rules_complete"] = False
+            result["solver"]["unverified_characters"] = list(self.unverified_character_keys)
+        return result
 
     def _prepare_targets(self) -> None:
         targets: dict[str, dict[str, dict[str, int]]] = {}
@@ -266,10 +471,19 @@ class _RemoldingAllocationPlanner:
         piece_rows: list[dict[str, Any]] = []
         code_index = reference.remolding_code_index()
         for row in self.repo.con.execute("SELECT uid,remolding_id,slots_json FROM remoldings"):
+            _raise_if_cancelled(self.should_cancel)
+            if str(row["uid"]) in self.excluded_uids:
+                continue
             try:
                 slots = json.loads(row["slots_json"] or "[]")
             except (TypeError, ValueError, json.JSONDecodeError):
                 slots = []
+            # A manually edited or damaged database may contain a JSON object
+            # or scalar instead of an array. One bad entry must not crash the
+            # allocator for every other owned remolding.
+            if not isinstance(slots, list):
+                slots = []
+            slots = [slot for slot in slots if isinstance(slot, dict)]
             factor = _piece_factor(int(row["remolding_id"]), slots)
             contrib: dict[str, int] = defaultdict(int)
             factor_contrib: dict[str, int] = defaultdict(int)
@@ -300,6 +514,19 @@ class _RemoldingAllocationPlanner:
                 pieces_by_factor[factor].append(piece)
         self.pieces_by_factor = pieces_by_factor
 
+    def allocation_count(self, cap: int) -> int:
+        total = 1
+        for factor in _REMOLDING_FACTORS:
+            required = tuple(sum(max(0, int(spec.get("count") or 0))
+                                 for spec in self.characters[key].get("slotDistribution", [])
+                                 if str(spec.get("factorType")) == factor) for key in self.keys)
+            if any(required):
+                total *= _bounded_allocation_count(required, len(self.pieces_by_factor[factor]),
+                                                   cap // total, self.should_cancel)
+                if total > cap:
+                    return cap + 1
+        return total
+
     def _prepare_phenomenon_goals(self) -> None:
         self.character_levels = {
             key: self.optimizer.calculation_level_for_key(
@@ -310,28 +537,88 @@ class _RemoldingAllocationPlanner:
         phenomenon_requirements = {
             key: self.recommendation.phenomenon_requirements(key) for key in self.keys
         }
+        stage_order = list(self.recommendation.rules.get("phenomenon_stage_order", []))
+        self.unverified_character_keys = []
         for key in self.keys:
-            stage = self.recommendation.phenomenon_stage_for_level(self.character_levels[key])
+            stage = self.recommendation.phenomenon_stage_for_level(self.character_levels[key], key)
             reqs = phenomenon_requirements.get(key, {})
+            # A known threshold does not prove the provisional physical slots.
+            # Avoid certifying a game-valid optimum for an unconfirmed layout.
+            if (not all(bool(reqs.get(name)) for name in stage_order)
+                    or self.characters[key].get("profileSource") in {"role_fallback", "user_configured", "manual_required"}):
+                self.unverified_character_keys.append(key)
             if stage not in reqs and reqs:
                 stage = next(reversed(reqs))
             self.phenomenon_goal_stage[key] = stage
             self.phenomenon_goal[key] = {
                 str(k): int(v) for k, v in reqs.get(stage, {}).items() if int(v) > 0
             }
+        self.phenomenon_rules_complete = not self.unverified_character_keys
 
     def _prepare_scores(self) -> None:
         score_cache: dict[str, dict[str, dict[str, Any]]] = {}
-        for key in self.keys:
+        for index, key in enumerate(self.keys, 1):
             _raise_if_cancelled(self.should_cancel)
+            def piece_progress(done, total):
+                self._report_progress(f'인형 {index}/{len(self.keys)} · 리몰딩 능력치',
+                                      done, total, '개')
+            extra = {'on_progress': piece_progress} if self.on_progress else {}
             scored_rows = self.recommendation.score_remolding_pieces(
                 key,
                 self.piece_rows,
                 sort_results=False,
-                should_cancel=self.should_cancel,
+                include_details=False,
+                should_cancel=self.should_cancel, **extra,
             )
+            _raise_if_cancelled(self.should_cancel)
             score_cache[key] = {str(r["uid"]): r for r in scored_rows}
         self.score_cache = score_cache
+        self._search_candidates = None
+
+    def _equivalent_candidates(self, factor: str) -> list[dict[str, Any]]:
+        """Keep enough physical copies of each objective-identical class.
+
+        Every omitted UID can be replaced by an unused retained UID: at most
+        the total capacity of this family can ever be selected. Eligibility,
+        option/factor totals and each eligible member's exact score must match.
+        Inventory and explicit physical enumeration counts remain untouched.
+        """
+        destinations = [key for key in self.keys if any(
+            str(spec.get("factorType")) == factor and int(spec.get("count") or 0) > 0
+            for spec in self.characters[key].get("slotDistribution", []))]
+        demand = sum(max(0, int(spec.get("count") or 0)) for key in destinations
+                     for spec in self.characters[key].get("slotDistribution", [])
+                     if str(spec.get("factorType")) == factor)
+        resources = self.pieces_by_factor.get(factor, [])
+        if not demand or len(resources) <= demand:
+            return list(resources)
+        counts: Counter = Counter()
+        kept = []
+        for resource in resources:
+            _raise_if_cancelled(self.should_cancel)
+            uid = str(resource["uid"])
+            scores = tuple(self.score_cache[key].get(uid) for key in destinations)
+            # Leave unsupported eligibility intact; exact solver must reject it.
+            if any(row is None for row in scores):
+                return list(resources)
+            signature = (tuple(sorted(resource["level_contributions"].items())),
+                         tuple(sorted(resource["factor_contributions"].items())),
+                         tuple(Fraction(str(row["score"])) for row in scores))
+            if counts[signature] < demand:
+                kept.append(resource)
+                counts[signature] += 1
+        return kept
+
+    def _candidate_pool(self, factor: str) -> list[dict[str, Any]]:
+        return (self._search_candidates if self._search_candidates is not None
+                else self.pieces_by_factor).get(factor, [])
+
+    def _exact_piece_score(self, key: str, piece: dict[str, Any]) -> Fraction:
+        score = piece.get("score") or 0
+        factor = str(piece.get("primary_factor") or "")
+        multiplier = (self.priority_multiplier
+                      if factor in self.priority_factors.get(key, set()) and score > 0 else 1)
+        return _exact_weighted_score(str(piece.get("score") or 0), str(multiplier))
 
     @staticmethod
     def _allocated_contributions(
@@ -352,6 +639,7 @@ class _RemoldingAllocationPlanner:
         phenomenon_weights: dict[str, dict[str, float]],
         *,
         allocated: list[dict[str, Any]] | None = None,
+        current_totals: tuple[dict[str, int], dict[str, int]] | None = None,
         explain: bool,
     ) -> float | tuple[float, str]:
         """Score the *marginal* value of one physical remolding.
@@ -371,8 +659,11 @@ class _RemoldingAllocationPlanner:
 
         planner = float(scored["score"])
         current_pieces = allocated or []
-        current_options = self._allocated_contributions(current_pieces, "level_contributions")
-        current_factors = self._allocated_contributions(current_pieces, "factor_contributions")
+        if current_totals is None:
+            current_options = self._allocated_contributions(current_pieces, "level_contributions")
+            current_factors = self._allocated_contributions(current_pieces, "factor_contributions")
+        else:
+            current_options, current_factors = current_totals
         notes: list[str] | None = ["리몰딩 추천 캐릭터별 점수"] if explain else None
 
         char_targets = self.targets.get(key, {})
@@ -435,7 +726,7 @@ class _RemoldingAllocationPlanner:
             # specs, so ordinary automatic allocations remain stable.
             objective = planner + pheno_score * 1e12
             if factor in self.priority_factors.get(key, set()) and planner > 0:
-                objective = planner * self.priority_multiplier
+                objective = planner * self.priority_multiplier + pheno_score * 1e12
 
         if notes is not None and labels:
             notes.append("남은 목표 기여 " + ", ".join(labels[:4]))
@@ -509,7 +800,7 @@ class _RemoldingAllocationPlanner:
                         0,
                     )
                     nodes.extend((key, slot) for slot in range(count))
-                resources = self.pieces_by_factor.get(factor, [])
+                resources = self._candidate_pool(factor)
                 if not nodes or not resources:
                     continue
                 chosen, meta = self.optimizer._assign_unique(
@@ -561,12 +852,17 @@ class _RemoldingAllocationPlanner:
                 _raise_if_cancelled(self.should_cancel)
                 nodes = [(key, slot) for key in self.keys if slot_counts.get(key, 0) > slot]
                 resources = [
-                    piece for piece in self.pieces_by_factor.get(factor, [])
+                    piece for piece in self._candidate_pool(factor)
                     if str(piece.get("uid") or "") not in used_uids
                 ]
                 if not nodes or not resources:
                     continue
 
+                totals = {
+                    key: (self._allocated_contributions(allocations[key], "level_contributions"),
+                          self._allocated_contributions(allocations[key], "factor_contributions"))
+                    for key, _ in nodes
+                }
                 chosen, meta = self.optimizer._assign_unique(
                     nodes,
                     resources,
@@ -577,6 +873,7 @@ class _RemoldingAllocationPlanner:
                         goal_weights,
                         phenomenon_weights,
                         allocated=allocations[node[0]],
+                        current_totals=totals[node[0]],
                         explain=False,
                     ),
                     allow_nonpositive=True,
@@ -587,6 +884,7 @@ class _RemoldingAllocationPlanner:
                         goal_weights,
                         phenomenon_weights,
                         allocated=allocations[node[0]],
+                        current_totals=totals[node[0]],
                         explain=True,
                     ),
                     should_cancel=self.should_cancel,
@@ -751,14 +1049,14 @@ class _RemoldingAllocationPlanner:
                     )
                 )
 
-        planner_by_priority: list[float] = []
+        planner_by_priority: list[Fraction] = []
         if self.has_explicit_character_priority:
             planner_by_priority = [
-                sum(float(x["score"]) for x in allocations[key])
+                sum(self._exact_piece_score(key, x) for x in allocations[key])
                 for key in self.character_priority_order
             ]
         planner_total = sum(
-            sum(float(x["score"]) for x in allocations[key]) for key in self.keys
+            sum(self._exact_piece_score(key, x) for x in allocations[key]) for key in self.keys
         )
         if any(self.targets.values()):
             return (
@@ -825,6 +1123,7 @@ class _RemoldingAllocationPlanner:
         best_alloc: dict[str, list[dict[str, Any]]] | None = None
         best_metric: tuple[Any, ...] | None = None
         rounds = 16 if any(self.targets.values()) or any(self.phenomenon_goal.values()) else 1
+        self._report_progress('리몰딩 배치 반복', 0, rounds, '회차')
         for _round in range(rounds):
             _raise_if_cancelled(self.should_cancel)
             allocations = self._run_assignment(weights, pheno_weights)
@@ -833,13 +1132,14 @@ class _RemoldingAllocationPlanner:
             if best_metric is None or metric > best_metric:
                 best_metric, best_alloc = metric, allocations
             self._update_dynamic_weights(weights, pheno_weights, pheno_status, target_status)
+            self._report_progress('리몰딩 배치 반복', _round + 1, rounds, '회차')
         return best_alloc or {k: [] for k in self.keys}
 
     def _local_metric(
         self,
         char_key: str,
         pieces: list[dict[str, Any]],
-        cache: dict[tuple[str, tuple[str, ...]], tuple[Any, ...]],
+        cache: OrderedDict[tuple[str, tuple[str, ...]], tuple[Any, ...]],
     ) -> tuple[Any, ...]:
         signature = (
             str(char_key),
@@ -847,6 +1147,7 @@ class _RemoldingAllocationPlanner:
         )
         cached_metric = cache.get(signature)
         if cached_metric is not None:
+            cache.move_to_end(signature)
             return cached_metric
         pheno = self.recommendation.phenomenon_status(
             char_key,
@@ -865,10 +1166,12 @@ class _RemoldingAllocationPlanner:
             self._phenomenon_metric((char_key,), {char_key: pheno})
         )
         parts = pheno_parts + target_parts if self.targets.get(char_key) else pheno_parts
-        planner = sum(float(x.get("score") or 0) for x in pieces)
+        planner = sum(self._exact_piece_score(char_key, x) for x in pieces)
         parts.append(planner)
         result = tuple(parts)
         cache[signature] = result
+        if len(cache) > _MAX_LOCAL_METRIC_CACHE:
+            cache.popitem(last=False)
         return result
 
     def _scored_resource(
@@ -882,7 +1185,7 @@ class _RemoldingAllocationPlanner:
             "score": scored["score"],
             "score_detail": scored,
             "factor_slot": factor_slot,
-            "priority_applied": False,
+            "priority_applied": str(resource.get("primary_factor") or "") in self.priority_factors.get(char_key, set()),
             "allocation_objective": float(scored["score"]),
             "allocation_note": "목표 포화도 재조정",
         }
@@ -897,12 +1200,13 @@ class _RemoldingAllocationPlanner:
         for owner_key, pieces in allocations.items():
             for piece in pieces:
                 owner[str(piece.get("uid") or "")] = owner_key
-        metric_cache: dict[tuple[str, tuple[str, ...]], tuple[Any, ...]] = {}
+        metric_cache: OrderedDict[tuple[str, tuple[str, ...]], tuple[Any, ...]] = OrderedDict()
 
         for _pass in range(2):
             _raise_if_cancelled(self.should_cancel)
             changed = False
-            for char_key in self.keys:
+            for index, char_key in enumerate(self.keys):
+                self._report_progress(f'목표 달성 재조정 · {_pass + 1}/2회차', index, len(self.keys), '인형')
                 _raise_if_cancelled(self.should_cancel)
                 if not self.targets.get(char_key) and not self.phenomenon_goal.get(char_key):
                     continue
@@ -918,7 +1222,7 @@ class _RemoldingAllocationPlanner:
                         continue
                     candidates = [
                         resource
-                        for resource in self.pieces_by_factor.get(factor, [])
+                        for resource in self._candidate_pool(factor)
                         if (
                             not owner.get(str(resource.get("uid") or ""))
                             or owner.get(str(resource.get("uid") or "")) == char_key
@@ -937,6 +1241,7 @@ class _RemoldingAllocationPlanner:
                             old = current[idx]
                             slot = int(old.get("factor_slot") or factor_slot_index)
                             for resource in candidates:
+                                _raise_if_cancelled(self.should_cancel)
                                 uid = str(resource.get("uid") or "")
                                 if (
                                     not uid
@@ -964,9 +1269,42 @@ class _RemoldingAllocationPlanner:
                             base_metric = best_metric
                             improved = changed = True
                     allocations[char_key] = current
+            self._report_progress(f'목표 달성 재조정 · {_pass + 1}/2회차', len(self.keys), len(self.keys), '인형')
             if not changed:
                 break
         return allocations
+
+    def _member_metric_vector(self, key, pieces):
+        """One member's additive contribution to the global lexicographic metric."""
+        pheno = self.recommendation.phenomenon_status(
+            key, pieces, character_level=self.character_levels[key])
+        targets = self.recommendation.target_status(pieces, self.targets.get(key, {}))
+        ph = self._phenomenon_metric((key,), {key: pheno})
+        zero_ph = (0,) * len(ph)
+        values = list(ph)
+        if self.has_explicit_character_priority:
+            for member in self.character_priority_order:
+                values.extend(ph if member == key else zero_ph)
+        favorite = key in self.priority_character_keys
+        values.extend(ph if favorite else zero_ph)
+        if any(self.targets.values()):
+            target_vectors = {priority: self._target_priority_metric((key,), {key: targets}, priority)
+                              for priority in self.priorities}
+            zero_target = (0, 0, 0, 0)
+            for priority in self.priorities:
+                target = target_vectors[priority]
+                values.extend(target)
+                if self.has_explicit_character_priority:
+                    for member in self.character_priority_order:
+                        values.extend(target if member == key else zero_target)
+            for priority in self.priorities:
+                if self.priority_character_keys:
+                    values.extend(target_vectors[priority] if favorite else zero_target)
+        score = sum(self._exact_piece_score(key, piece) for piece in pieces)
+        if self.has_explicit_character_priority:
+            values.extend(score if member == key else 0 for member in self.character_priority_order)
+        values.append(score)
+        return tuple(values)
 
     def _global_swap_rebalance(
         self, allocations: dict[str, list[dict[str, Any]]]
@@ -986,58 +1324,323 @@ class _RemoldingAllocationPlanner:
             return allocations
 
         current = {key: list(allocations.get(key, [])) for key in self.keys}
-        pheno_status, target_status = self._status_summaries(current)
-        current_metric = self._allocation_metric(current, pheno_status, target_status)
+        cache = OrderedDict()
 
-        for _pass in range(3):
+        def contribution(key, pieces):
+            signature = (key, tuple(sorted(str(piece.get('uid') or '') for piece in pieces)))
+            if signature not in cache:
+                cache[signature] = self._member_metric_vector(key, pieces)
+                if len(cache) > _MAX_LOCAL_METRIC_CACHE:
+                    cache.popitem(last=False)
+            cache.move_to_end(signature)
+            return cache[signature]
+
+        for pass_index in range(3):
             _raise_if_cancelled(self.should_cancel)
+            vectors = {key: contribution(key, current[key]) for key in self.keys}
+            current_metric = tuple(map(sum, zip(*vectors.values())))
             best_metric = current_metric
-            best_trial: dict[str, list[dict[str, Any]]] | None = None
-
+            best_trial = None
+            total = len(self.keys) * (len(self.keys) - 1) // 2
+            done = 0
+            detail = f'인형 간 교환 재조정 · {pass_index + 1}/3회차'
+            self._report_progress(detail, done, total, '인형 쌍')
             for left_index, left_key in enumerate(self.keys):
-                left_pieces = current.get(left_key, [])
+                left_pieces = current[left_key]
                 for right_key in self.keys[left_index + 1:]:
-                    right_pieces = current.get(right_key, [])
-                    for left_piece_index, left_piece in enumerate(left_pieces):
-                        factor = str(left_piece.get("primary_factor") or "")
+                    right_pieces = current[right_key]
+                    unchanged = tuple(a - b - c for a, b, c in zip(
+                        current_metric, vectors[left_key], vectors[right_key]))
+                    for li, lp in enumerate(left_pieces):
+                        factor = str(lp.get('primary_factor') or '')
                         if not factor:
                             continue
-                        for right_piece_index, right_piece in enumerate(right_pieces):
-                            if str(right_piece.get("primary_factor") or "") != factor:
+                        for ri, rp in enumerate(right_pieces):
+                            _raise_if_cancelled(self.should_cancel)
+                            if str(rp.get('primary_factor') or '') != factor:
                                 continue
-
-                            left_replacement = self._scored_resource(
-                                left_key,
-                                right_piece,
-                                int(left_piece.get("factor_slot") or 1),
-                            )
-                            right_replacement = self._scored_resource(
-                                right_key,
-                                left_piece,
-                                int(right_piece.get("factor_slot") or 1),
-                            )
-                            if left_replacement is None or right_replacement is None:
+                            left = self._scored_resource(left_key, rp, int(lp.get('factor_slot') or 1))
+                            right = self._scored_resource(right_key, lp, int(rp.get('factor_slot') or 1))
+                            if left is None or right is None:
                                 continue
-
-                            trial = {key: list(value) for key, value in current.items()}
-                            trial[left_key][left_piece_index] = left_replacement
-                            trial[right_key][right_piece_index] = right_replacement
-                            trial_pheno, trial_targets = self._status_summaries(trial)
-                            trial_metric = self._allocation_metric(
-                                trial,
-                                trial_pheno,
-                                trial_targets,
-                            )
+                            lt, rt = list(left_pieces), list(right_pieces)
+                            lt[li], rt[ri] = left, right
+                            trial_metric = tuple(a + b + c for a, b, c in zip(
+                                unchanged, contribution(left_key, lt), contribution(right_key, rt)))
                             if trial_metric > best_metric:
                                 best_metric = trial_metric
-                                best_trial = trial
-
+                                best_trial = (left_key, lt, right_key, rt)
+                    done += 1
+                    if done == total or done % 8 == 0:
+                        self._report_progress(detail, done, total, '인형 쌍')
             if best_trial is None:
                 break
-            current = best_trial
-            current_metric = best_metric
-
+            left_key, lt, right_key, rt = best_trial
+            current[left_key], current[right_key] = lt, rt
         return current
+
+    def _paired_phenomenon_rebalance(
+        self, allocations: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Bounded two-slot repair for a missed phenomenon gate.
+
+        Only unassigned pieces may enter. Retain up to 12 single-replacement
+        candidates per slot, ranked by the existing local lexicographic metric.
+        Keep different contribution signatures to avoid filling the shortlist
+        with identical rolls. Accept only a strict full-objective improvement.
+        This is a heuristic, never an exactness proof.
+        """
+        current = {key: list(pieces) for key, pieces in allocations.items()}
+        pheno, targets = self._status_summaries(current)
+        incumbent = self._allocation_metric(current, pheno, targets)
+        for index, key in enumerate(self.keys, 1):
+            _raise_if_cancelled(self.should_cancel)
+            self._report_progress('현상 미달 복수 교체 탐색', index - 1, len(self.keys), '인형')
+            if not self.phenomenon_goal.get(key) or (pheno[key].get("desired") or {}).get("active"):
+                continue
+            pieces = current[key]
+            occupied = {str(p["uid"]) for rows in current.values() for p in rows}
+            cache: OrderedDict[tuple[str, tuple[str, ...]], tuple[Any, ...]] = OrderedDict()
+            candidates: list[list[dict[str, Any]]] = []
+            for i, old in enumerate(pieces):
+                ranked = []
+                for resource in self._candidate_pool(old["primary_factor"]):
+                    _raise_if_cancelled(self.should_cancel)
+                    if resource["uid"] in occupied:
+                        continue
+                    replacement = self._scored_resource(key, resource, int(old["factor_slot"]))
+                    if replacement is None:
+                        continue
+                    trial = list(pieces)
+                    trial[i] = replacement
+                    ranked.append((self._local_metric(key, trial, cache), replacement))
+                ranked.sort(key=lambda row: row[0], reverse=True)
+                shortlist = []
+                seen: Counter[Any] = Counter()
+                for _, replacement in ranked:
+                    signature = (tuple(sorted(replacement["level_contributions"].items())), replacement["score"])
+                    if seen[signature] >= 2:
+                        continue
+                    seen[signature] += 1
+                    shortlist.append(replacement)
+                    if len(shortlist) >= 12:
+                        break
+                candidates.append(shortlist)
+            best_local = self._local_metric(key, pieces, cache)
+            best = None
+            for left, right in combinations(range(len(pieces)), 2):
+                for a in candidates[left]:
+                    for b in candidates[right]:
+                        _raise_if_cancelled(self.should_cancel)
+                        if a["uid"] == b["uid"]:
+                            continue
+                        trial = list(pieces)
+                        trial[left], trial[right] = a, b
+                        metric = self._local_metric(key, trial, cache)
+                        if metric > best_local:
+                            best_local, best = metric, trial
+            if best is not None:
+                trial = dict(current)
+                trial[key] = best
+                trial_pheno, trial_targets = self._status_summaries(trial)
+                metric = self._allocation_metric(trial, trial_pheno, trial_targets)
+                if metric > incumbent and self._valid_allocation(trial):
+                    current, pheno, targets, incumbent = trial, trial_pheno, trial_targets, metric
+        self._report_progress('현상 미달 복수 교체 탐색', len(self.keys), len(self.keys), '인형')
+        return current
+
+    def _exact_small_improvement(
+        self,
+        heuristic: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Prove the best allocation when its entire search space is small.
+
+        The large-inventory solver remains a bounded heuristic. For small
+        inputs, enumerate unordered groups per character/factor and compare
+        them using the *same* lexicographic phenomenon/target objective. This
+        also handles a shortage (all available pieces are allocated), without
+        accepting lower-quality outcomes or an unbounded factorial search.
+
+        The cap counts complete candidate allocations, including all ways to
+        distribute a short supply, rather than treating slot permutations as
+        distinct states. This is an internal exact-search fallback, not a claim
+        that large inventories have a proven global optimum.
+        """
+        if not self.keys:
+            return heuristic
+        factors: list[tuple[str, tuple[int, ...], tuple[dict[str, Any], ...], int]] = []
+        total_states = 1
+        limit = self.exhaustive_limit or (20_000 if len(self.keys) == 1 else _MAX_EXACT_ALLOCATION_STATES)
+        for factor in _REMOLDING_FACTORS:
+            required = tuple(
+                sum(
+                    max(0, int(spec.get("count") or 0))
+                    for spec in self.characters[key].get("slotDistribution", [])
+                    if str(spec.get("factorType")) == factor
+                )
+                for key in self.keys
+            )
+            if not any(required):
+                continue
+            resources = tuple(self.pieces_by_factor.get(factor, ()) if self.exhaustive_limit is not None
+                              else self._equivalent_candidates(factor))
+            # An unscorable piece cannot be used by a character; avoid
+            # claiming an exhaustive proof when eligibility differs.
+            if any(
+                str(resource.get("uid") or "") not in self.score_cache[key]
+                for resource in resources for key, need in zip(self.keys, required)
+                if need
+            ):
+                return heuristic
+            available = len(resources)
+            must_use = min(available, sum(required))
+            allowed_leftovers = available - must_use
+
+            factor_states = _bounded_allocation_count(
+                required, available, limit // total_states,
+                self.should_cancel,
+            )
+            if factor_states <= 0 or total_states * factor_states > limit:
+                return heuristic
+            total_states *= factor_states
+            factors.append((factor, required, resources, allowed_leftovers))
+        if not factors:
+            return heuristic
+
+        current = {key: [] for key in self.keys}
+        initial_pheno, initial_targets = self._status_summaries(heuristic)
+        best_metric = self._allocation_metric(heuristic, initial_pheno, initial_targets)
+        best = heuristic
+        visited = 0
+
+        # Cache repeated member states only within this fixed-input search.
+        # Never cache global metrics or skip complete candidate allocations.
+        @lru_cache(maxsize=512)
+        def member_status(key: str, signature: tuple[str, ...]):
+            pieces = current[key]
+            return (self.recommendation.phenomenon_status(
+                        key, pieces, character_level=self.character_levels[key]),
+                    self.recommendation.target_status(pieces, self.targets.get(key, {})))
+
+        def assign_factor_groups(
+            remaining: tuple[dict[str, Any], ...],
+            required: tuple[int, ...],
+            allowed_leftovers: int,
+            index: int = 0,
+        ):
+            if index == len(required):
+                if len(remaining) == allowed_leftovers:
+                    yield ()
+                return
+            later_capacity = sum(required[index + 1:])
+            lower = max(0, len(remaining) - allowed_leftovers - later_capacity)
+            upper = min(required[index], len(remaining) - allowed_leftovers)
+            for take in range(lower, upper + 1):
+                for indices in combinations(range(len(remaining)), take):
+                    chosen_indices = set(indices)
+                    chosen = tuple(remaining[i] for i in indices)
+                    leftover = tuple(
+                        piece for i, piece in enumerate(remaining) if i not in chosen_indices
+                    )
+                    for later in assign_factor_groups(
+                        leftover, required, allowed_leftovers, index + 1
+                    ):
+                        yield (chosen, *later)
+
+        self._report_progress('전수탐색', 0, total_states, '조합')
+        def search(factor_index: int) -> None:
+            nonlocal visited, best_metric, best
+            _raise_if_cancelled(self.should_cancel)
+            if factor_index == len(factors):
+                visited += 1
+                if visited % 64 == 0:
+                    self._report_progress('전수탐색', visited, total_states, '조합')
+                statuses = {key: member_status(key, tuple(str(p["uid"]) for p in current[key]))
+                            for key in self.keys}
+                pheno = {key: status[0] for key, status in statuses.items()}
+                targets = {key: status[1] for key, status in statuses.items()}
+                metric = self._allocation_metric(current, pheno, targets)
+                if metric > best_metric:
+                    best_metric = metric
+                    best = {key: list(items) for key, items in current.items()}
+                return
+            _factor, required, resources, allowed_leftovers = factors[factor_index]
+            for grouping in assign_factor_groups(resources, required, allowed_leftovers):
+                lengths = {key: len(current[key]) for key in self.keys}
+                for key, pieces in zip(self.keys, grouping):
+                    for piece in pieces:
+                        current[key].append(
+                            self._scored_resource(key, piece, len(current[key]) + 1)
+                        )
+                search(factor_index + 1)
+                for key, count in lengths.items():
+                    del current[key][count:]
+        search(0)
+        self._report_progress('전수탐색', visited, total_states, '조합')
+        if visited != total_states or visited > limit:
+            raise RuntimeError("전수탐색 조합 수 검증 불일치")
+        self._exact_small_proven = True
+        return best
+
+    def _valid_allocation(self, allocations: dict[str, list[dict[str, Any]]]) -> bool:
+        """Independently validate physical UIDs, contents and fill counts.
+
+        A solver's score/slots/factor labels must never be trusted as input:
+        they must be the canonical values for the selected inventory UID.
+        Without this check a malformed solver candidate could pass the UID
+        uniqueness check while displaying wrong options or a forged score.
+        """
+        if not isinstance(allocations, dict) or set(allocations) != set(self.keys):
+            return False
+        originals = {str(row["uid"]): row for row in self.piece_rows}
+        used: set[str] = set()
+        assigned_by_factor: Counter[str] = Counter()
+        required_by_factor: Counter[str] = Counter()
+        for key in self.keys:
+            capacities: dict[str, int] = defaultdict(int)
+            for spec in self.characters[key].get("slotDistribution", []):
+                factor = str(spec.get("factorType") or "")
+                capacities[factor] += max(0, int(spec.get("count") or 0))
+            required_by_factor.update(capacities)
+            actual: dict[str, int] = defaultdict(int)
+            pieces = allocations[key]
+            if not isinstance(pieces, list):
+                return False
+            for piece in pieces:
+                if not isinstance(piece, dict):
+                    return False
+                uid = str(piece.get("uid") or "")
+                source = originals.get(uid)
+                expected_score = self.score_cache.get(key, {}).get(uid)
+                if not uid or uid in used or source is None or expected_score is None:
+                    return False
+                # Never accept altered factor families, rolled options or
+                # artificial score boosts in a purported certified solution.
+                for field in ("remolding_id", "primary_factor", "slots",
+                              "level_contributions", "factor_contributions"):
+                    if piece.get(field) != source.get(field):
+                        return False
+                try:
+                    score = float(piece.get("score"))
+                    canonical_score = float(expected_score["score"])
+                except (TypeError, ValueError, OverflowError, KeyError):
+                    return False
+                if not math.isfinite(score) or score != canonical_score:
+                    return False
+                used.add(uid)
+                factor = str(source.get("primary_factor") or "")
+                actual[factor] += 1
+                assigned_by_factor[factor] += 1
+                if actual[factor] > capacities.get(factor, 0):
+                    return False
+        # In shortage situations, all valid eligible pieces must be consumed;
+        # otherwise every requested slot must be filled. A partially populated
+        # result must not be mislabeled as a complete solver solution.
+        for factor in _REMOLDING_FACTORS:
+            available = len(self.pieces_by_factor.get(factor, ()))
+            if assigned_by_factor[factor] != min(available, required_by_factor[factor]):
+                return False
+        return True
 
     def _build_result(
         self, allocations: dict[str, list[dict[str, Any]]]
@@ -1053,6 +1656,18 @@ class _RemoldingAllocationPlanner:
                 allocations[key],
                 key=lambda x: (str(x["primary_factor"]), int(x["factor_slot"])),
             )
+            # Search retains only scalar scores. Rebuild detailed explanations
+            # for the final physical selections, preserving the public result.
+            details = self.recommendation.score_remolding_pieces(
+                key, pieces, sort_results=False, should_cancel=self.should_cancel
+            )
+            _raise_if_cancelled(self.should_cancel)
+            if len(details) != len(pieces) or any(
+                detail["uid"] != piece["uid"] or detail["score"] != piece["score"]
+                for piece, detail in zip(pieces, details)
+            ):
+                raise ValueError("리몰딩 상세 점수 검증 실패")
+            pieces = [dict(piece, score_detail=detail) for piece, detail in zip(pieces, details)]
             score = sum(float(x["score"]) for x in pieces)
             total += score
             missing = max(0, need - len(pieces))
@@ -1172,6 +1787,8 @@ class EquipmentOptimizer:
                 raise InterruptedError("작업이 취소되었습니다.")
             row_weights: list[float] = []
             for j, resource in enumerate(resources):
+                if j % 64 == 0:
+                    _raise_if_cancelled(should_cancel)
                 value = scorer(node, resource)
                 if isinstance(value, tuple):
                     score, why = value
@@ -1210,39 +1827,75 @@ class EquipmentOptimizer:
 
     def best_remolding_set(
         self, character_key: str, *, excluded_uids: set[str] | None = None,
+        character_level_override: int | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        on_progress: Callable[[dict], None] | None = None,
+        exhaustive_limit: int | None = None,
+        search_mode: str = "auto",
     ) -> dict[str, Any]:
-        char = self.recommendation.get_character(character_key)
-        excluded_uids = excluded_uids or set()
-        rows = self.recommendation.score_owned_remoldings(character_key)
-        by_factor: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for row in rows:
-            if should_cancel and should_cancel():
-                raise InterruptedError("작업이 취소되었습니다.")
-            if str(row["uid"]) in excluded_uids:
-                continue
-            factor = _piece_factor(int(row["remolding_id"]), row["slots"])
-            if factor:
-                row = dict(row)
-                row["primary_factor"] = factor
-                by_factor[factor].append(row)
-        selected: list[dict[str, Any]] = []
-        shortages: list[str] = []
-        for req in char.get("slotDistribution", []):
-            factor, count = req["factorType"], int(req["count"])
-            candidates = sorted(by_factor.get(factor, []), key=lambda r: (-float(r["score"]), str(r["uid"])))
-            take = candidates[:count]
-            selected.extend(take)
-            if len(take) < count:
-                shortages.append(f"{reference.remolding_rules()['factor_names'].get(factor, factor)} {count-len(take)}개 부족")
-        return {
-            "character_key": character_key,
-            "character": char,
-            "pieces": selected,
-            "total_score": sum(float(x["score"]) for x in selected),
-            "shortages": shortages,
-            "aggregate_levels": self.recommendation.aggregate_option_levels(selected),
+        """Recommend six owned pieces using the SAME gates as global allocation.
+
+        Previously this path simply took the highest individually scored pieces
+        per factor, and could recommend an unactivated Lv.60 flower even when
+        a feasible activated combination existed. Keep the single-character
+        result contract while sharing the global planner's phenomenon and
+        user-target ordering, inventory exclusion and cancellation policy.
+        """
+        key = str(character_key)
+        targets = self.recommendation.get_target_profile(key)
+        allocation = self.allocate_remoldings(
+            [key],
+            targets_by_character={key: targets},
+            character_level_override=character_level_override,
+            excluded_uids=excluded_uids,
+            should_cancel=should_cancel,
+            on_progress=on_progress,
+            exhaustive_limit=exhaustive_limit,
+            search_mode=search_mode,
+        )
+        row = allocation["rows"][0]
+        # The single-piece UI also shows auditable option components. The
+        # formation planner scores them internally but carries physical slots;
+        # decorate only the six selected pieces to preserve that public view.
+        detailed = {
+            piece["uid"]: piece
+            for piece in self.recommendation.score_remolding_pieces(
+                key, row["pieces"], sort_results=False, should_cancel=should_cancel
+            )
         }
+        selected = [
+            {**piece, "slots": detailed[piece["uid"]]["slots"]}
+            if piece["uid"] in detailed else piece
+            for piece in row["pieces"]
+        ]
+        shortages = []
+        for requirement in row["character"].get("slotDistribution", []):
+            factor = str(requirement.get("factorType") or "")
+            need = int(requirement.get("count") or 0)
+            have = sum(1 for piece in row["pieces"] if piece.get("primary_factor") == factor)
+            if have < need:
+                factor_name = reference.remolding_rules().get("factor_names", {}).get(factor, factor)
+                shortages.append(f"{factor_name} {need - have}개 부족")
+        return {
+            "character_key": key,
+            "character": row["character"],
+            "pieces": selected,
+            "total_score": row["score"],
+            "shortages": shortages,
+            "aggregate_levels": row["aggregate_levels"],
+            "phenomenon_status": row["phenomenon_status"],
+            "target_status": row["target_status"],
+            "character_level": row["character_level"],
+            "solver": dict(allocation.get("solver") or {}),
+        }
+
+    def estimate_remolding_allocations(self, character_keys, *, cap=10**300, should_cancel=None):
+        planner = _RemoldingAllocationPlanner(
+            self, character_keys, priority_factors=None, priority_multiplier=2.0,
+            targets_by_character=None, priority_character_keys=None,
+            character_priority_order=None, character_level_override=None, should_cancel=should_cancel)
+        planner._prepare_inventory()
+        return planner.allocation_count(cap)
 
     def allocate_remoldings(
         self,
@@ -1255,14 +1908,12 @@ class EquipmentOptimizer:
         character_priority_order: Iterable[str] | None = None,
         character_level_override: int | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        excluded_uids: set[str] | None = None,
+        on_progress: Callable[[dict], None] | None = None,
+        exhaustive_limit: int | None = None,
+        search_mode: str = "auto",
     ) -> dict[str, Any]:
-        """Allocate physical remolding pieces uniquely across characters.
-
-        Targets are unlimited and can be grouped by priority. Each target uses
-        the current ``{"level": 6, "weight": 100, "priority": 1}`` shape.
-        Priority 1 remains lexicographically more important than lower groups;
-        favorites are only a soft tie-break after phenomenon/target correctness.
-        """
+        """Allocate unique pieces; target priority is lexicographic, favorites a soft tie-break."""
         return _RemoldingAllocationPlanner(
             self,
             character_keys,
@@ -1273,6 +1924,10 @@ class EquipmentOptimizer:
             character_priority_order=character_priority_order,
             character_level_override=character_level_override,
             should_cancel=should_cancel,
+            excluded_uids=excluded_uids,
+            on_progress=on_progress,
+            exhaustive_limit=exhaustive_limit,
+            search_mode=search_mode,
         ).run()
 
     def apply_formation_result(self, plan_id: int, result: dict[str, Any]) -> dict[str, Any]:
@@ -1390,12 +2045,21 @@ class EquipmentOptimizer:
         character_priority_order: Iterable[str] | None,
         character_level_override: int | None,
         should_cancel: Callable[[], bool] | None,
-    ) -> None:
+        on_progress: Callable[[dict], None] | None = None,
+        locked_positions: frozenset[int] = frozenset(),
+    ) -> dict[str, Any]:
+        eligible_members = [m for m in members if int(m['position']) not in locked_positions]
         keys_by_pos, valid_keys, priority_by_key, targets_by_key = self._formation_remolding_inputs(
-            members,
+            eligible_members,
             remolding_priority_by_position,
             remolding_targets_by_position,
         )
+        # Preserve pieces belonging to locked or unlinked members. They cannot
+        # be assigned again by the shared formation-wide allocator.
+        reserved = {str(u) for m in members if int(m['position']) not in keys_by_pos
+                    for u in m.get('remolding_uids', [])}
+        if len(set(valid_keys)) != len(valid_keys):
+            raise ValueError('동일 리몰딩 캐릭터가 제대에 중복되었습니다.')
         allocation = self.allocate_remoldings(
             valid_keys,
             priority_factors=priority_by_key,
@@ -1405,7 +2069,9 @@ class EquipmentOptimizer:
             character_priority_order=character_priority_order,
             character_level_override=character_level_override,
             should_cancel=should_cancel,
-        )
+            excluded_uids=reserved,
+            on_progress=on_progress,
+        ) if valid_keys else {'rows': [], 'solver': {'backend': 'none', 'status': 'no_candidates', 'optimal': False}}
         by_key = {row["character_key"]: row for row in allocation["rows"]}
         factor_names = reference.remolding_rules().get("factor_names", {})
         for pos, key in keys_by_pos.items():
@@ -1442,8 +2108,11 @@ class EquipmentOptimizer:
 
         for member in members:
             pos = int(member["position"])
-            if pos not in keys_by_pos:
+            if pos in locked_positions:
+                result[pos].notes["remolding"] = "사용자 고정 · 현재 리몰딩 유지"
+            elif pos not in keys_by_pos:
                 result[pos].notes["remolding"] = "캐릭터와 리몰딩 추천 기준을 연결하지 못해 현재 리몰딩 유지"
+        return {key: value for key, value in (allocation.get('solver') or {}).items() if key != 'elapsed_seconds'}
 
     @staticmethod
     def _formation_changes(
@@ -1478,6 +2147,8 @@ class EquipmentOptimizer:
         remolding_character_priority_order: Iterable[str] | None = None,
         character_level_override: int | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        on_progress: Callable[[dict], None] | None = None,
+        locked_positions: Iterable[int] = (),
     ) -> dict[str, Any]:
         """Preview physical remolding assignment for one formation."""
         from .formations import FormationService
@@ -1490,7 +2161,12 @@ class EquipmentOptimizer:
             raise ValueError("자동 배치할 인형이 없습니다. 먼저 제대에 인형을 배치하거나 게임 제대를 가져오세요.")
         result = self._initial_optimized_members(members)
 
-        self._optimize_formation_remoldings(
+        locked_positions = tuple(locked_positions)
+        if (any(type(p) is not int for p in locked_positions)
+                or len(set(locked_positions)) != len(locked_positions)
+                or not set(locked_positions) <= {int(m['position']) for m in members}):
+            raise ValueError('리몰딩 고정 인형 오류')
+        solver = self._optimize_formation_remoldings(
             members,
             result,
             remolding_priority_by_position=remolding_priority_by_position,
@@ -1499,6 +2175,8 @@ class EquipmentOptimizer:
             character_priority_order=remolding_character_priority_order,
             character_level_override=character_level_override,
             should_cancel=should_cancel,
+            on_progress=on_progress,
+            locked_positions=frozenset(locked_positions),
         )
 
         changes = self._formation_changes(members, result, should_cancel)
@@ -1510,6 +2188,8 @@ class EquipmentOptimizer:
             "plan": plan,
             "categories": ["remolding"],
             "members": members_out,
+            "solver": solver,
+            "locked_positions": list(locked_positions),
             "changes": changes,
             "remolding_priority_by_position": {
                 str(key): sorted(value)

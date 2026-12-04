@@ -30,8 +30,6 @@ class FormationSkillCycleOrderDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("스킬사이클 순서")
-        self.resize(500, 560)
-        self.setMinimumSize(420, 440)
 
         self._members = {
             int(row.get("doll_id") or 0): dict(row)
@@ -45,7 +43,7 @@ class FormationSkillCycleOrderDialog(QDialog):
         ]
         self._initial_order = self._normalized(initial_order)
 
-        root = dialog_layout(self)
+        root = dialog_layout(self, preferred=(500, 560), minimum=(420, 440))
         root.addWidget(page_title(
             "스킬사이클 사용 순서",
             "오버레이는 아래 순서를 위에서부터 그대로 표시합니다. "

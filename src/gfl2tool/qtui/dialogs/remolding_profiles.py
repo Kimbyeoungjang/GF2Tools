@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import (
-    QAbstractSpinBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -11,8 +11,10 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QToolButton,
     QVBoxLayout,
@@ -22,53 +24,84 @@ from PySide6.QtWidgets import (
 from ... import reference
 from ...repository import Repository
 from ...services.remolding_recommendation import RemoldingRecommendationService
+from .. import theme
 from ..theme import FACTOR_ORDER
 from ..widgets import dialog_layout, help_icon, page_title, show_error
 
 
 class StepperBox(QWidget):
-    """Dark-theme-safe numeric input with explicit text step buttons."""
+    """Number editor using a plain line edit, avoiding Windows QSpinBox text clipping.
+
+    QSpinBox with NoButtons and application-wide QSS could paint *only* a
+    one-pixel cursor on affected Windows/Qt versions, regardless of width.
+    Keep a normal line-edit for direct entry, explicit validation and separate
+    +/- buttons. The visible numeric text does not rely on Qt's spinbox editor.
+    """
 
     def __init__(
-        self,
-        minimum: int,
-        maximum: int,
-        value: int,
-        *,
-        step: int = 1,
-        prefix: str = "",
-        parent=None,
+        self, minimum: int, maximum: int, value: int, *,
+        step: int = 1, prefix: str = "", parent=None,
     ):
         super().__init__(parent)
+        self.minimum = int(minimum)
+        self.maximum = max(self.minimum, int(maximum))
+        self.step = max(1, int(step))
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(3)
+        layout.setSpacing(4)
 
-        self.spin = QSpinBox()
-        self.spin.setRange(int(minimum), int(maximum))
-        self.spin.setSingleStep(max(1, int(step)))
-        self.spin.setValue(int(value))
-        self.spin.setPrefix(prefix)
-        self.spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.spin.setMinimumWidth(84)
+        if prefix:
+            prefix_label = QLabel(prefix)
+            prefix_label.setObjectName("SectionTitle")
+            prefix_label.setMinimumWidth(prefix_label.fontMetrics().horizontalAdvance(prefix) + 6)
+            layout.addWidget(prefix_label)
+
+        self.spin = QLineEdit(str(max(self.minimum, min(self.maximum, int(value)))))
+        self.spin.setObjectName("TargetNumberEdit")
+        self.spin.setValidator(QIntValidator(self.minimum, self.maximum, self.spin))
+        self.spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.spin.setMinimumWidth(94)
+        self.spin.setMinimumHeight(38)
+        self.spin.setMaxLength(max(2, len(str(self.maximum))))
+        self.spin.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.refresh_theme()
+        self.spin.editingFinished.connect(self._normalize)
         layout.addWidget(self.spin, 1)
 
         self.down = QToolButton()
         self.down.setObjectName("StepButton")
         self.down.setText("−")
-        self.down.setToolTip("값 줄이기")
-        self.down.clicked.connect(self.spin.stepDown)
+        self.down.setFixedWidth(30)
+        self.down.clicked.connect(lambda: self._change(-self.step))
         layout.addWidget(self.down)
-
         self.up = QToolButton()
         self.up.setObjectName("StepButton")
         self.up.setText("+")
-        self.up.setToolTip("값 늘리기")
-        self.up.clicked.connect(self.spin.stepUp)
+        self.up.setFixedWidth(30)
+        self.up.clicked.connect(lambda: self._change(self.step))
         layout.addWidget(self.up)
 
+    def refresh_theme(self) -> None:
+        self.spin.setStyleSheet(
+            f"QLineEdit#TargetNumberEdit {{color: {theme.TEXT}; background: {theme.PANEL_ALT};"
+            f" border: 2px solid {theme.INFO}; font-size: 14pt; font-weight: bold;"
+            f" padding: 4px 5px; selection-color: {theme.TEXT};"
+            f" selection-background-color: {theme.SELECT};}}"
+            f"QLineEdit#TargetNumberEdit:focus {{ border-color: {theme.ACCENT}; }}"
+        )
+
+    def _normalize(self) -> None:
+        self.spin.setText(str(self.value()))
+
+    def _change(self, delta: int) -> None:
+        self.spin.setText(str(max(self.minimum, min(self.maximum, self.value() + delta))))
+
     def value(self) -> int:
-        return int(self.spin.value())
+        try:
+            value = int(self.spin.text().strip())
+        except ValueError:
+            return self.minimum
+        return max(self.minimum, min(self.maximum, value))
 
 
 class TargetProfileDialog(QDialog):
@@ -92,19 +125,10 @@ class TargetProfileDialog(QDialog):
         self.option_meta = reference.remolding_options()
 
         self.setWindowTitle(title)
-        self.resize(820, 690)
-        self.setMinimumSize(720, 560)
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
 
-        root = dialog_layout(self)
-        root.addWidget(
-            page_title(
-                title,
-                "자동 배치에서 맞출 목표를 직접 지정합니다. "
-                "가중치는 클수록 같은 우선순위 안에서 더 큰 비중을 두며, 우선순위는 숫자가 작을수록 높습니다.",
-            )
-        )
-
+        root = dialog_layout(self, preferred=(810, 730), minimum=(660, 555))
+        root.addWidget(page_title(title))
         self._build_header(root)
         self._build_rows_area(root)
         self._load_initial_rows(initial_targets)
@@ -112,29 +136,14 @@ class TargetProfileDialog(QDialog):
         self._build_buttons(root)
 
     def _build_header(self, root) -> None:
+        # Keep advanced help off the main canvas; each stat control owns a
+        # label, so headers no longer drift when Qt changes DPI or font size.
         header = QHBoxLayout()
-        header.setContentsMargins(10, 0, 10, 0)
-        stat_header = QLabel("스탯")
-        stat_header.setObjectName("Muted")
-        stat_header.setMinimumWidth(190)
-        header.addWidget(stat_header, 1)
-
-        header_help = {
-            "가중치": "100이 기본값이며 값이 클수록 같은 우선순위에서 해당 목표의 배치 점수 비중이 커집니다.",
-            "우선순위": "1이 가장 높습니다. 1번 목표를 먼저 맞춘 뒤 2, 3… 순으로 고려합니다.",
-        }
-        for text, width in (("목표 레벨", 150), ("가중치", 150), ("우선순위", 150)):
-            cell = QHBoxLayout()
-            cell.setSpacing(3)
-            label = QLabel(text)
-            label.setObjectName("Muted")
-            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            label.setMinimumWidth(width - (24 if text in header_help else 0))
-            cell.addWidget(label, 1)
-            if text in header_help:
-                cell.addWidget(help_icon(header_help[text]))
-            header.addLayout(cell)
-        header.addSpacing(38)
+        heading = QLabel("목표 목록")
+        heading.setObjectName("SectionTitle")
+        header.addWidget(heading)
+        header.addWidget(help_icon("가중치 기본 100 · 우선순위 1이 가장 높음"))
+        header.addStretch(1)
         root.addLayout(header)
 
     def _build_rows_area(self, root) -> None:
@@ -148,6 +157,7 @@ class TargetProfileDialog(QDialog):
         scroll.setObjectName("TargetProfileScroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.setWidget(self.row_host)
         root.addWidget(scroll, 1)
 
@@ -242,36 +252,48 @@ class TargetProfileDialog(QDialog):
         meta = self.option_meta.get(key, {})
         row = QFrame()
         row.setObjectName("Panel")
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(7)
+        layout = QVBoxLayout(row)
+        layout.setContentsMargins(12, 8, 12, 10)
+        layout.setSpacing(6)
 
         factor = str(meta.get("factorType") or "")
         factor_label = str(self.factor_names.get(factor, factor)) if factor else "분류 없음"
-        name = QLabel(f"{meta.get('nameKR') or key}  ·  {factor_label}")
-        name.setMinimumWidth(190)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
+        name = QLabel(str(meta.get("nameKR") or key))
+        name.setObjectName("SectionTitle")
         name.setWordWrap(True)
-        layout.addWidget(name, 1)
-
-        level_spin = StepperBox(1, max(1, int(meta.get("maxLevel") or 1)), max(1, level), prefix="Lv.")
-        level_spin.setMinimumWidth(150)
-        layout.addWidget(level_spin)
-
-        weight_spin = StepperBox(0, 10000, max(0, weight), step=10)
-        weight_spin.setToolTip("값이 클수록 같은 우선순위 안에서 이 목표의 점수 비중이 커집니다. 100이 기본값입니다.")
-        weight_spin.setMinimumWidth(150)
-        layout.addWidget(weight_spin)
-
-        priority_spin = StepperBox(1, 99, max(1, priority))
-        priority_spin.setToolTip("숫자가 작을수록 높은 우선순위입니다. 1이 가장 먼저 달성할 목표입니다.")
-        priority_spin.setMinimumWidth(150)
-        layout.addWidget(priority_spin)
-
+        title_row.addWidget(name, 1)
+        category = QLabel(factor_label)
+        category.setObjectName("Muted")
+        title_row.addWidget(category)
         remove = QPushButton("삭제")
         remove.setObjectName("DangerButton")
-        remove.setFixedWidth(54)
+        remove.setFixedWidth(56)
         remove.clicked.connect(lambda: self._remove_row(key))
-        layout.addWidget(remove)
+        title_row.addWidget(remove)
+        layout.addLayout(title_row)
+
+        numeric = QHBoxLayout()
+        numeric.setSpacing(10)
+        level_spin = StepperBox(1, max(1, int(meta.get("maxLevel") or 1)), max(1, level), prefix="Lv.")
+        weight_spin = StepperBox(0, 10000, max(0, weight), step=10)
+        priority_spin = StepperBox(1, 99, max(1, priority))
+        for label_text, stepper, hint in (
+            ("목표 레벨", level_spin, "목표 옵션의 레벨"),
+            ("가중치", weight_spin, "기본 100 · 값이 클수록 같은 우선순위에서 중요"),
+            ("우선순위", priority_spin, "숫자가 작을수록 높은 우선순위 · 1이 가장 높음"),
+        ):
+            column = QVBoxLayout()
+            column.setSpacing(3)
+            label = QLabel(label_text)
+            label.setObjectName("Muted")
+            label.setToolTip(hint)
+            column.addWidget(label)
+            stepper.setToolTip(hint)
+            column.addWidget(stepper)
+            numeric.addLayout(column, 1)
+        layout.addLayout(numeric)
 
         self.values[key] = (level_spin, weight_spin, priority_spin, row)
         self.rows.addWidget(row)
@@ -317,10 +339,8 @@ class SlotProfileDialog(QDialog):
         character = self.svc.get_character(character_key)
 
         self.setWindowTitle("리몰딩 장착칸")
-        self.resize(480, 330)
-        self.setMinimumSize(440, 300)
 
-        root = dialog_layout(self)
+        root = dialog_layout(self, preferred=(480, 330), minimum=(440, 300))
         root.addWidget(
             page_title(
                 "리몰딩 장착칸",

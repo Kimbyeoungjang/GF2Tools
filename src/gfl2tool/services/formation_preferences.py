@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 from typing import Any, Iterable
 
-from ..atomic_io import atomic_write_json
+from ..atomic_io import atomic_write_bytes
+from ..user_json import read_user_json, versioned_maps
 
 SCHEMA_ID = "gfl2-formation-member-preferences"
 SCHEMA_VERSION = 1
@@ -21,36 +22,91 @@ def _clean_actions(value: object) -> list[str]:
 
 
 class FormationMemberPreferenceStore:
-    """Formation-local display and skill-cycle overrides.
+    """Formation-local display, skill-cycle overrides and read-only saved observations.
 
     Preferences deliberately live outside the strict SQLite schema. They are
-    user presentation/planning choices, not captured game state, and are backed
-    up with the other user-side JSON files.
+    user presentation/planning choices; saved observations are a separate map.
+    Both are backed up with the other user-side JSON files.
     """
 
     def __init__(self, data_dir: str | Path):
         self.path = Path(data_dir) / "formation_member_preferences.json"
 
-    def load(self) -> dict[str, Any]:
-        if not self.path.is_file():
-            return {"schema_id": SCHEMA_ID, "schema_version": SCHEMA_VERSION, "plans": {}}
+    @staticmethod
+    def _valid(raw):
+        return (versioned_maps(raw, SCHEMA_ID, (SCHEMA_VERSION,), ('plans',),
+                               ('captured_formations', 'equipment_plans', 'final_panel_presets'))
+                and all(isinstance(plan, dict) and all(isinstance(row, dict) for row in plan.values())
+                        for plan in raw['plans'].values())
+                and all(isinstance(row, dict) for section in ('captured_formations', 'equipment_plans', 'final_panel_presets')
+                        for row in raw.get(section, {}).values()))
+
+    def load(self, *, strict=False) -> dict[str, Any]:
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            raw = {}
-        if not isinstance(raw, dict) or raw.get("schema_id") != SCHEMA_ID or int(raw.get("schema_version") or 0) != SCHEMA_VERSION:
+            raw = read_user_json(self.path, self._valid)
+        except ValueError:
+            if strict:
+                raise
+            raw = None
+        if raw is None:
             return {"schema_id": SCHEMA_ID, "schema_version": SCHEMA_VERSION, "plans": {}}
         plans = raw.get("plans") if isinstance(raw.get("plans"), dict) else {}
-        return {"schema_id": SCHEMA_ID, "schema_version": SCHEMA_VERSION, "plans": dict(plans)}
+        result = {"schema_id": SCHEMA_ID, "schema_version": SCHEMA_VERSION, "plans": dict(plans)}
+        if isinstance(raw.get('captured_formations'), dict):
+            result['captured_formations'] = dict(raw['captured_formations'])
+        if isinstance(raw.get('equipment_plans'), dict):
+            result['equipment_plans'] = dict(raw['equipment_plans'])
+        if isinstance(raw.get('final_panel_presets'), dict):
+            result['final_panel_presets'] = dict(raw['final_panel_presets'])
+        return result
 
-    def save(self, payload: dict[str, Any]) -> Path:
+    @staticmethod
+    def clean_payload(payload: dict[str, Any]) -> dict[str, Any]:
         clean = {
             "schema_id": SCHEMA_ID,
             "schema_version": SCHEMA_VERSION,
             "plans": dict(payload.get("plans") or {}),
         }
+        if payload.get('captured_formations'):
+            clean['captured_formations'] = dict(payload['captured_formations'])
+        if payload.get('equipment_plans'):
+            clean['equipment_plans'] = dict(payload['equipment_plans'])
+        if payload.get('final_panel_presets'):
+            clean['final_panel_presets'] = dict(payload['final_panel_presets'])
+        return clean
+
+    def encode(self, payload: dict[str, Any]) -> bytes:
+        # Stable LF bytes on Windows and POSIX for crash recovery comparisons.
+        return json.dumps(self.clean_payload(payload), ensure_ascii=False, indent=2).encode("utf-8")
+
+    def save(self, payload: dict[str, Any]) -> Path:
+        read_user_json(self.path, self._valid)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        return atomic_write_json(self.path, clean, ensure_ascii=False, indent=2)
+        return atomic_write_bytes(self.path, self.encode(payload))
+
+    def save_captured_formation(self, plan_id: int, created_at: str, observation: dict[str, Any]) -> Path:
+        payload = self.load(strict=True)
+        payload.setdefault('captured_formations', {})[str(plan_id)] = {
+            'created_at': created_at, 'observation': observation,
+        }
+        return self.save(payload)
+
+    def captured_formation(self, plan_id: int, created_at: str):
+        entry = self.load().get('captured_formations', {}).get(str(plan_id))
+        if not isinstance(entry, dict) or entry.get('created_at') != created_at:
+            return None
+        observation = entry.get('observation')
+        if isinstance(observation, dict) and isinstance(observation.get('slots'), list):
+            return observation
+        return None
+
+    def remove_captured_formation(self, plan_id: int) -> None:
+        payload = self.load(strict=True)
+        captured = payload.get('captured_formations', {}).pop(str(plan_id), None)
+        equipment = payload.get('equipment_plans', {}).pop(str(plan_id), None)
+        presets = payload.get('final_panel_presets', {}).pop(str(plan_id), None)
+        if captured is not None or equipment is not None or presets is not None:
+            self.save(payload)
 
     @staticmethod
     def _keys(plan_id: int, position: int) -> tuple[str, str]:
@@ -65,7 +121,7 @@ class FormationMemberPreferenceStore:
         return raw
 
     def update_member(self, plan_id: int, position: int, doll_id: int, **changes: object) -> Path:
-        payload = self.load()
+        payload = self.load(strict=True)
         plans = payload.setdefault("plans", {})
         plan_key, pos_key = self._keys(plan_id, position)
         plan = plans.setdefault(plan_key, {})
@@ -89,7 +145,7 @@ class FormationMemberPreferenceStore:
         return self.save(payload)
 
     def clear_member(self, plan_id: int, position: int) -> Path:
-        payload = self.load()
+        payload = self.load(strict=True)
         plans = payload.get("plans") or {}
         plan_key, pos_key = self._keys(plan_id, position)
         plan = plans.get(plan_key)
@@ -100,7 +156,7 @@ class FormationMemberPreferenceStore:
         return self.save(payload)
 
     def clear_plan(self, plan_id: int) -> Path:
-        payload = self.load()
+        payload = self.load(strict=True)
         plans = payload.get("plans") or {}
         plans.pop(str(int(plan_id)), None)
         return self.save(payload)
@@ -113,7 +169,7 @@ class FormationMemberPreferenceStore:
 
     def set_plan_skill_actions(self, plan_id: int, rows: Iterable[dict[str, Any]]) -> Path:
         """Apply multiple formation-local cycles with one atomic JSON write."""
-        payload = self.load()
+        payload = self.load(strict=True)
         plans = payload.setdefault("plans", {})
         plan_key = str(int(plan_id))
         plan = dict(plans.get(plan_key) or {})

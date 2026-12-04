@@ -3738,12 +3738,12 @@
       ],
       "phenomenonStages": {
         "배아": {
-          "support": 6,
+          "support": 5,
           "sentinel": 2
         },
         "떡잎": {
           "support": 8,
-          "sentinel": 5
+          "sentinel": 3
         },
         "꽃눈": {
           "bulwark": 1,
@@ -4336,6 +4336,102 @@
           "bulwark": 15,
           "support": 5,
           "sentinel": 9
+        }
+      }
+    },
+    {
+      "id": 61,
+      "key": "faelynn",
+      "nameKR": "페일린",
+      "dollType": "sentinel",
+      "elementType": "corrosion",
+      "slotTypes": [
+        "sentinel",
+        "vanguard",
+        "bulwark"
+      ],
+      "imagoformType": "imagoform_420",
+      "tags": [
+        "광역형",
+        "액티브주력",
+        "공격계수"
+      ],
+      "phenomenonStages": {
+        "배아": {
+          "vanguard": 2,
+          "sentinel": 5
+        },
+        "떡잎": {
+          "vanguard": 3,
+          "sentinel": 8
+        },
+        "꽃눈": {
+          "bulwark": 1,
+          "vanguard": 4,
+          "sentinel": 9
+        },
+        "꽃봉오리": {
+          "bulwark": 2,
+          "vanguard": 6,
+          "sentinel": 11
+        },
+        "꽃망울": {
+          "bulwark": 2,
+          "vanguard": 7,
+          "sentinel": 15
+        },
+        "꽃": {
+          "bulwark": 3,
+          "vanguard": 8,
+          "sentinel": 18
+        }
+      }
+    },
+    {
+      "id": 62,
+      "key": "koleda",
+      "nameKR": "콜레다",
+      "dollType": "vanguard",
+      "elementType": "hydro",
+      "slotTypes": [
+        "vanguard",
+        "sentinel",
+        "bulwark"
+      ],
+      "imagoformType": "imagoform_420",
+      "tags": [
+        "혼합형",
+        "액티브주력",
+        "공격계수"
+      ],
+      "phenomenonStages": {
+        "배아": {
+          "vanguard": 5,
+          "sentinel": 2
+        },
+        "떡잎": {
+          "vanguard": 8,
+          "sentinel": 3
+        },
+        "꽃눈": {
+          "bulwark": 1,
+          "vanguard": 9,
+          "sentinel": 4
+        },
+        "꽃봉오리": {
+          "bulwark": 2,
+          "vanguard": 11,
+          "sentinel": 6
+        },
+        "꽃망울": {
+          "bulwark": 2,
+          "vanguard": 15,
+          "sentinel": 7
+        },
+        "꽃": {
+          "bulwark": 3,
+          "vanguard": 18,
+          "sentinel": 8
         }
       }
     }

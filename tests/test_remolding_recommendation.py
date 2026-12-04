@@ -11,7 +11,7 @@ from gfl2tool.services.remolding_recommendation import RemoldingRecommendationSe
 def test_remolding_recommendation_reference_and_recommendation(tmp_path):
     with Repository(tmp_path / "a.db") as repo:
         svc = RemoldingRecommendationService(repo)
-        assert len(svc.list_characters()) == 60
+        assert len(svc.list_characters()) == 62
         nemesis = svc.get_character("nemesis")
         assert nemesis["nameKR"] == "네메시스"
         assert nemesis["slotDistribution"] == [
@@ -152,7 +152,8 @@ def test_exact_character_phenomenon_threshold_exceptions(tmp_path):
     """Planner snapshot has real per-character exceptions beyond generic imagoforms."""
     with Repository(tmp_path / "pheno-exact.db") as repo:
         svc = RemoldingRecommendationService(repo)
-        assert svc.phenomenon_requirements("basti")["배아"] == {"support": 6, "sentinel": 2}
+        assert svc.phenomenon_requirements("basti")["배아"] == {"support": 5, "sentinel": 2}
+        assert svc.phenomenon_requirements("basti")["떡잎"] == {"support": 8, "sentinel": 3}
         assert svc.phenomenon_requirements("basti")["꽃"] == {"bulwark": 3, "support": 18, "sentinel": 8}
         assert svc.phenomenon_requirements("colphne")["꽃눈"] == {"bulwark": 4, "support": 8, "sentinel": 1}
         assert svc.phenomenon_requirements("colphne")["꽃"] == {"bulwark": 8, "support": 18, "sentinel": 3}
@@ -404,3 +405,46 @@ def test_phenomenon_level_checkpoints_cover_all_six_stages(tmp_path):
             key = str(character["key"])
             requirements = svc.phenomenon_requirements(key)
             assert all(stage in requirements for stage in stages), key
+
+
+def test_compact_scores_preserve_sort_and_final_explanation(tmp_path):
+    from gfl2tool.services.optimizer import EquipmentOptimizer
+    from test_v109_exact_optimizer import _piece, _planner
+    with Repository(tmp_path / 'compact.db') as repo:
+        repo.replace_remoldings([
+            _piece('a', 'sentinel', [('sentinel_1', 3), ('unknown_key', 1)]),
+            _piece('b', 'vanguard', [('vanguard_1', 2)]),
+        ])
+        planner = _planner(repo)
+        svc = planner.recommendation
+        for key in planner.keys:
+            detailed = svc.score_remolding_pieces(key, planner.piece_rows)
+            compact = svc.score_remolding_pieces(key, planner.piece_rows, include_details=False)
+            assert compact == [{k: row[k] for k in ('uid', 'score', 'eligible_slots')} for row in detailed]
+            assert all(set(row) == {'uid', 'score', 'eligible_slots'} for row in planner.score_cache[key].values())
+        result = EquipmentOptimizer(repo).allocate_remoldings(['nemesis'], character_level_override=60)
+        for row in result['rows']:
+            for piece in row['pieces']:
+                assert piece['score_detail'] == svc.score_remolding_pieces(row['character_key'], [piece])[0]
+
+
+def test_equipped_piece_display_surplus_does_not_fill_wrong_family():
+    svc = RemoldingRecommendationService()
+    pieces = [_display_piece(f's{i}', 'sentinel', []) for i in range(6)]
+    summary = svc.equipped_piece_display('nemesis', pieces)
+    assert (summary['required'], summary['assigned'], summary['missing'], summary['extra']) == (6, 4, 2, 2)
+    visible = [p for g in summary['groups'] for p in g['pieces']]
+    assert sum(bool(p.get('missing')) for p in visible) == 2
+    assert sum(bool(p.get('extra')) for p in visible) == 2
+    assert {p['uid'] for p in visible if p.get('uid')} == {p['uid'] for p in pieces}
+
+
+def test_equipped_piece_display_duplicate_and_foreign_family_do_not_fill_slots():
+    svc = RemoldingRecommendationService()
+    pieces = [_display_piece('s1', 'sentinel', []), _display_piece('s1', 'sentinel', []),
+              _display_piece('b1', 'bulwark', []), _display_piece('v1', 'vanguard', [])]
+    summary = svc.equipped_piece_display('nemesis', pieces)
+    assert (summary['required'], summary['assigned'], summary['missing'], summary['extra']) == (6, 2, 4, 2)
+    visible = [p for g in summary['groups'] for p in g['pieces']]
+    assert sum(bool(p.get('duplicate')) for p in visible) == 1
+    assert all(p.get('extra') for p in visible if p.get('duplicate') or p.get('uid') == 'b1')

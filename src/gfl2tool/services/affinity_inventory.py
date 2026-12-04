@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Mapping
 
 from ..atomic_io import atomic_write_json
+from ..user_json import read_user_json
 
 
 AFFINITY_INVENTORY_FILE = "affinity_inventory.json"
@@ -41,16 +41,23 @@ class AffinityInventoryStore:
                 clean[key] = count
         return clean
 
+    @staticmethod
+    def _valid(raw):
+        return (type(raw.get('schema')) is int and raw['schema'] == AFFINITY_INVENTORY_SCHEMA and isinstance(raw.get('items'), dict))
+
     def load(self) -> dict[str, int]:
         try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
+            payload = read_user_json(self.path, self._valid)
+        except ValueError:
+            return {}
+        if payload is None:
             return {}
         if not isinstance(payload, dict):
             return {}
         return self._clean_counts(payload.get("items"))
 
     def save(self, counts: Mapping[str, int]) -> Path:
+        read_user_json(self.path, self._valid)
         clean = self._clean_counts(counts)
         payload = {
             "schema": AFFINITY_INVENTORY_SCHEMA,

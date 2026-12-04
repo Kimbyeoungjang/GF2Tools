@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from html import escape
 from typing import Any
 
 from PySide6.QtCore import (
@@ -106,9 +107,14 @@ class DataTableModel(QAbstractTableModel):
                 getter if getter is not None else self._columns[index.column()][1],
             )
             return value
-        if role == Qt.ItemDataRole.DisplayRole:
+        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             value = self._value(row, self._columns[index.column()][1])
-            return "" if value is None else str(value)
+            text = "" if value is None else str(value)
+            if role == Qt.ItemDataRole.ToolTipRole:
+                # Use only the already visible cell value, never the hidden row payload.
+                # Explicit rich-text escaping preserves literal game markup and line breaks.
+                return f"<qt>{escape(text).replace(chr(10), '<br>')}</qt>" if text else None
+            return text
         return None
 
     def headerData(self, section: int, orientation, role=Qt.ItemDataRole.DisplayRole):  # noqa: N802
@@ -484,7 +490,11 @@ class DollCardDelegate(QStyledItemDelegate):
             sub,
         )
 
-        if self.show_rank:
+        if self.show_rank and entry.get("rank_unobserved"):
+            painter.setPen(QColor(theme.MUTED))
+            painter.drawText(QRect(rect.left()+6, rank_y, rect.width()-12, rank_height),
+                             Qt.AlignmentFlag.AlignCenter, "0돌")
+        elif self.show_rank:
             try:
                 rank = max(0, min(6, int(entry.get("rank") if entry.get("rank") is not None else (entry.get("row") or {}).get("rank", 0))))
             except (TypeError, ValueError):

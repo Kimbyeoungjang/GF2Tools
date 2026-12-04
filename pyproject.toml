@@ -12,8 +12,9 @@ requires-python = ">=3.11,<3.14"
 dependencies = ["PySide6-Essentials>=6.8,<7", "Pillow>=10"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "coverage>=7.8,<8"]
 build = ["pyinstaller>=6.11,<7"]
+optimization = ["ortools>=9.12,<10"]
 
 [project.scripts]
 gfl2tool = "gfl2tool.cli:main"
@@ -26,7 +27,8 @@ version = {attr = "gfl2tool._version.__version__"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-gfl2tool = ["reference_data/*.json", "resources/*.json", "resources/fonts/*.ttf"]
+gfl2tool = ["reference_data/*.json", "reference_data/approved_reference/*.json", "reference_data/approved_reference/*.zip", "resources/*.json", "resources/fonts/*.ttf"]
+gf2_account_import = ["static_tables/*.csv", "static_achievements/*.csv"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
